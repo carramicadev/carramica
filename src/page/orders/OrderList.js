@@ -623,7 +623,10 @@ const OrderList = () => {
         link: item?.midtrans?.redirect_url,
         harga: item?.totalHargaProduk + item?.totalOngkir,
         ordId: ord?.orderId ?? ord?.ordId,
-        sales: `${userData?.firstName || ""} ${userData?.lastName || ""}`,
+        // orders created through the ERM API (carramica.com) have no userId
+        sales: item?.api
+          ? "Carramica API"
+          : `${userData?.firstName || ""} ${userData?.lastName || ""}`,
         resiCreatedBy: `${resiCreatedBy?.firstName || ""} ${
           resiCreatedBy?.lastName || ""
         }`,
@@ -727,7 +730,10 @@ const OrderList = () => {
         link: item?.midtrans?.redirect_url,
         harga: item?.totalHargaProduk + item?.totalOngkir,
         ordId: ord?.orderId ?? ord?.ordId,
-        sales: `${userData?.firstName || ""} ${userData?.lastName || ""}`,
+        // orders created through the ERM API (carramica.com) have no userId
+        sales: item?.api
+          ? "Carramica API"
+          : `${userData?.firstName || ""} ${userData?.lastName || ""}`,
         resiCreatedBy: `${resiCreatedBy?.firstName || ""} ${
           resiCreatedBy?.lastName || ""
         }`,
