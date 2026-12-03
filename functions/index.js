@@ -35,6 +35,36 @@ admin.initializeApp();
 const CryptoJS = require("crypto-js");
 const firestore = admin.firestore();
 
+// Every callable below is for logged-in ERM staff only: a Firebase Auth user
+// that also has a users/{uid} document (created by an admin).
+const requireStaff = async (context) => {
+  if (!context?.auth?.uid) {
+    throw new functions.https.HttpsError(
+      "unauthenticated",
+      "Silakan login ke ERM terlebih dahulu"
+    );
+  }
+  const snap = await firestore.doc(`users/${context.auth.uid}`).get();
+  if (!snap.exists) {
+    throw new functions.https.HttpsError(
+      "permission-denied",
+      "Akun ini tidak terdaftar sebagai pengguna ERM"
+    );
+  }
+  return snap.data();
+};
+
+const requireAdmin = async (context) => {
+  const user = await requireStaff(context);
+  if (user.rules !== "admin") {
+    throw new functions.https.HttpsError(
+      "permission-denied",
+      "Hanya admin yang boleh melakukan ini"
+    );
+  }
+  return user;
+};
+
 // Create and deploy your first functions
 // https://firebase.google.com/docs/functions/get-started
 // exports.getQuotation = jakartaFn.https.onCall(async (data, context) => {
@@ -227,6 +257,7 @@ const firestore = admin.firestore();
 // });
 
 exports.sumOrders = jakartaFn.https.onCall(async (data, context) => {
+  await requireStaff(context);
   try {
     const snapshot = await firestore.collection("orders").get();
 
@@ -279,6 +310,7 @@ exports.sumOrders = jakartaFn.https.onCall(async (data, context) => {
 });
 
 exports.createOrder = jakartaFn.https.onCall(async (data, context) => {
+  await requireStaff(context);
   try {
     if (!data.id || !data.amount) {
       throw new functions.https.HttpsError(
@@ -355,6 +387,7 @@ exports.createOrder = jakartaFn.https.onCall(async (data, context) => {
 });
 
 exports.cekStatus = jakartaFn.https.onCall(async (data, context) => {
+  await requireStaff(context);
   try {
     if (!data.order_id) {
       throw new functions.https.HttpsError(
@@ -386,6 +419,7 @@ exports.cekStatus = jakartaFn.https.onCall(async (data, context) => {
 
 // cancel order
 exports.cancelOrder = jakartaFn.https.onCall(async (data, context) => {
+  await requireStaff(context);
   try {
     if (!data.id) {
       throw new functions.https.HttpsError(
@@ -450,6 +484,7 @@ exports.cancelOrder = jakartaFn.https.onCall(async (data, context) => {
 
 // delete payment linl
 exports.deletePaymentLink = jakartaFn.https.onCall(async (data, context) => {
+  await requireStaff(context);
   try {
     if (!data.id) {
       throw new functions.https.HttpsError(
@@ -853,6 +888,7 @@ exports.paperNotification = jakartaQiscusFn().https.onRequest(async (req, res) =
 
 // add user
 exports.createUser = jakartaFn.https.onCall(async (data, context) => {
+  await requireAdmin(context);
   let isError = false;
 
   try {
@@ -881,6 +917,13 @@ exports.createUser = jakartaFn.https.onCall(async (data, context) => {
 });
 // delete user
 exports.deleteUser = jakartaFn.https.onCall(async (data, context) => {
+  await requireAdmin(context);
+  if (data?.id && data.id === context.auth.uid) {
+    throw new functions.https.HttpsError(
+      "failed-precondition",
+      "Tidak bisa menghapus akun sendiri"
+    );
+  }
   try {
     const deleteUser = await admin.auth().deleteUser(data.id);
     return deleteUser;
@@ -889,6 +932,7 @@ exports.deleteUser = jakartaFn.https.onCall(async (data, context) => {
   }
 });
 exports.getDistrict = jakartaFn.https.onCall(async (data, context) => {
+  await requireStaff(context);
   try {
     if (!data.value) {
       throw new functions.https.HttpsError(
@@ -919,6 +963,7 @@ exports.getDistrict = jakartaFn.https.onCall(async (data, context) => {
 });
 
 exports.getRates = jakartaFn.https.onCall(async (data, context) => {
+  await requireStaff(context);
   try {
     if (
       !data.items ||
@@ -1238,6 +1283,7 @@ exports.getRates = jakartaFn.https.onCall(async (data, context) => {
 // (throws on failure, so the frontend only marks a WA as sent when it was sent).
 exports.qontakSendWAToSender = jakartaQiscusFn().https.onCall(
   async (data, context) => {
+  await requireStaff(context);
     const requireFields = (...fields) => {
       if (fields.some((field) => !data?.[field])) {
         throw new functions.https.HttpsError(
@@ -1766,6 +1812,7 @@ exports.sendPaymentReminders = jakartaQiscusFn({ timeoutSeconds: 300 })
 
 // paper id
 exports.createPartner = jakartaFn.https.onCall(async (data, context) => {
+  await requireStaff(context);
   try {
     if (!data.phone || !data.name || !data.number || !data.type) {
       throw new functions.https.HttpsError(
@@ -1806,6 +1853,7 @@ exports.createPartner = jakartaFn.https.onCall(async (data, context) => {
 });
 
 exports.createTransaction = jakartaFn.https.onCall(async (data, context) => {
+  await requireStaff(context);
   try {
     if (!data.data) {
       throw new functions.https.HttpsError(

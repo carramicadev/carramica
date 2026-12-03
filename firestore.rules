@@ -1,0 +1,106 @@
+rules_version = '2';
+
+// Firestore rules for Carramica ERM (carramica-prod and charamica-8bb03).
+// Deploy: firebase deploy --only firestore:rules --project <project>
+//
+// Rules are permissive-by-match: if ANY matching rule allows a request, it is
+// allowed. So there is deliberately no catch-all /{document=**} rule; every
+// collection the ERM web app uses is listed below, everything else is closed.
+// Cloud Functions use the Admin SDK and are not affected by these rules.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+    function userDoc() {
+      return /databases/$(database)/documents/users/$(request.auth.uid);
+    }
+    // A staff member = logged in AND has a users/{uid} document (created by an admin).
+    function isStaff() {
+      return signedIn() && exists(userDoc());
+    }
+    function isAdmin() {
+      return isStaff() && get(userDoc()).data.rules == "admin";
+    }
+
+    // ----- users: only admins manage users; staff may edit their own profile
+    // but never their role, userId or warehouse.
+    match /users/{uid} {
+      allow read: if isStaff();
+      allow create, delete: if isAdmin();
+      allow update: if isAdmin()
+        || (isStaff()
+            && request.auth.uid == uid
+            && !request.resource.data.diff(resource.data).affectedKeys()
+                  .hasAny(["rules", "userId", "warehouse"]));
+    }
+
+    // ----- settings
+    // settings/counter (invoice / order numbers) and settings/counter/orders/counter
+    match /settings/counter/{path=**} {
+      allow read, write: if isStaff();
+    }
+    // menu access per role: admin only
+    match /settings/rules/menu/{role} {
+      allow read: if isStaff();
+      allow write: if isAdmin();
+    }
+    // order-table column choice: each user only their own
+    match /settings/rules/column/{uid} {
+      allow read, write: if isStaff() && request.auth.uid == uid;
+    }
+    // settings/integrasiApi and anything else under settings: server only
+
+    // ----- warehouses: staff read, admin write
+    match /warehouse/{id} {
+      allow read: if isStaff();
+      allow write: if isAdmin();
+    }
+
+    // ----- day-to-day ERM data: any staff member
+    match /orders/{path=**} {
+      allow read, write: if isStaff();
+    }
+    match /orders-backup/{path=**} {
+      allow read, write: if isStaff();
+    }
+    match /contact/{path=**} {
+      allow read, write: if isStaff();
+    }
+    match /product/{path=**} {
+      allow read, write: if isStaff();
+    }
+    // read by src/page/report/productReport.js
+    match /products/{path=**} {
+      allow read: if isStaff();
+    }
+    match /categories/{path=**} {
+      allow read, write: if isStaff();
+    }
+    match /sales/{path=**} {
+      allow read, write: if isStaff();
+    }
+    match /payment_notifications/{path=**} {
+      allow read, write: if isStaff();
+    }
+    match /error-data/{path=**} {
+      allow read, write: if isStaff();
+    }
+
+    // ----- integrations (settings pages are admin-only in the UI)
+    match /accurate_settings/{path=**} {
+      allow read, write: if isStaff();
+    }
+    match /accurate_sync_logs/{path=**} {
+      allow read: if isStaff();
+    }
+    match /desty_settings/{path=**} {
+      allow read, write: if isStaff();
+    }
+
+    // Server only (no rule = closed): apiKeys, apiLogs, apiOrderRefs,
+    // apiRateLimits, orders-midtrans, typesense_sync, desty_*_logs,
+    // settings/integrasiApi.
+  }
+}
