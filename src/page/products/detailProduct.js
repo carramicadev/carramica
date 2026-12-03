@@ -59,16 +59,6 @@ export default function DetailProduct() {
     warning_stock: 0,
     status: "Live",
     category: {},
-    // Desty fields
-    destyConnected: false,
-    destySkuNumber: "",
-    destySpuId: "",
-    destyLastSync: null,
-    isDestyProduct: false,
-    // Stock breakdown from Desty (Gudang Online)
-    onHandStock: 0,
-    promotionStock: 0,
-    orderStock: 0,
   });
   const [error, setError] = useState({
     weight: "",

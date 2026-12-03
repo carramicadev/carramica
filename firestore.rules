@@ -88,19 +88,8 @@ service cloud.firestore {
       allow read, write: if isStaff();
     }
 
-    // ----- integrations (settings pages are admin-only in the UI)
-    match /accurate_settings/{path=**} {
-      allow read, write: if isStaff();
-    }
-    match /accurate_sync_logs/{path=**} {
-      allow read: if isStaff();
-    }
-    match /desty_settings/{path=**} {
-      allow read, write: if isStaff();
-    }
-
     // Server only (no rule = closed): apiKeys, apiLogs, apiOrderRefs,
-    // apiRateLimits, orders-midtrans, typesense_sync, desty_*_logs,
-    // settings/integrasiApi.
+    // apiRateLimits, orders-midtrans, typesense_sync, settings/integrasiApi.
+    // No longer used (closed): desty_*, accurate_* (integrations removed).
   }
 }
