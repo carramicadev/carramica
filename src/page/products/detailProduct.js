@@ -118,6 +118,18 @@ export default function DetailProduct() {
       [name]: "",
     });
   };
+  // Harga Website (carramica.com). Kosong = pakai Harga Jual.
+  // Mengubahnya secara manual menghapus tanda "perlu dicek".
+  const handleHargaWebsiteChange = (e) => {
+    const { value } = e.target;
+    const parsed = value === "" ? null : parseInt(value, 10);
+    setForm({
+      ...form,
+      hargaWebsite: Number.isNaN(parsed) ? null : parsed,
+      hargaWebsiteAuto: false,
+    });
+    setError({ ...error, hargaWebsite: "" });
+  };
   const [loading, setLoading] = useState(true);
   useEffect(() => {
     const docRef = doc(firestore, "product", productId);
@@ -292,6 +304,17 @@ export default function DetailProduct() {
     }
     if (!form.stok) {
       newError.stok = "stok is required";
+    }
+    if (
+      form.hargaWebsite !== null &&
+      form.hargaWebsite !== undefined &&
+      form.hargaWebsite !== ""
+    ) {
+      if (!(Number(form.hargaWebsite) > 0)) {
+        newError.hargaWebsite = "Harga Website harus lebih dari 0, atau kosongkan";
+      } else if (Number(form.hargaWebsite) > Number(form.harga)) {
+        newError.hargaWebsite = "Harga Website tidak boleh lebih tinggi dari Harga Jual";
+      }
     }
 
     return newError;
@@ -599,6 +622,51 @@ export default function DetailProduct() {
                   onChange={handleFormChange}
                 />
               </div>
+            </div>
+
+            <div className="col-md-6 mb-4">
+              <label className="form-label fw-medium" for="harga-website" style={{ marginBottom: "8px" }}>
+                Harga Website{" "}
+                {form?.hargaWebsiteAuto && (
+                  <span className="badge bg-warning text-dark" style={{ marginLeft: "6px" }}>
+                    perlu dicek
+                  </span>
+                )}
+              </label>
+              <div className="input-group">
+                <span className="input-group-text">Rp</span>
+                <input
+                  className={`form-control ${error.hargaWebsite ? "is-invalid" : ""}`}
+                  id="harga-website"
+                  name="hargaWebsite"
+                  type="number"
+                  min="0"
+                  placeholder="Kosong = sama dengan Harga Jual"
+                  value={form?.hargaWebsite ?? ""}
+                  onChange={handleHargaWebsiteChange}
+                />
+                {error.hargaWebsite && <div className="invalid-feedback">{error.hargaWebsite}</div>}
+              </div>
+              <small style={{ color: "#888", display: "block", marginTop: "6px" }}>
+                Harga yang dilihat pembeli di carramica.com. Harga Jual tampil sebagai harga coret; order dari website
+                tercatat dengan diskon sebesar selisihnya.
+              </small>
+              {form?.hargaWebsiteAuto && (
+                <div style={{ marginTop: "6px", fontSize: "13px" }}>
+                  <span style={{ color: "#8a6d00" }}>
+                    Diisi otomatis dari order website
+                    {form?.hargaWebsiteAutoOrderId ? ` ${form.hargaWebsiteAutoOrderId}` : ""}.
+                  </span>{" "}
+                  <button
+                    type="button"
+                    className="btn btn-link btn-sm p-0"
+                    onClick={() => setForm({ ...form, hargaWebsiteAuto: false })}
+                  >
+                    Tandai sudah dicek
+                  </button>
+                  <span style={{ color: "#888" }}> (lalu simpan)</span>
+                </div>
+              )}
             </div>
           </div>
         </div>

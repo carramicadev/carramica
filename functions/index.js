@@ -1583,8 +1583,11 @@ const lastReminderSentAt = (reminders) => {
 // Note: runWith() changes jakartaFn itself, so functions defined below this one
 // (createPartner, createTransaction) also inherit these options. That was
 // already true for timeoutSeconds before Qiscus; kept as is on purpose.
-exports.sendPaymentReminders = jakartaFn
-  .runWith({ timeoutSeconds: 300, secrets: QISCUS_SECRETS })
+// [lama] jakartaFn.runWith(...) mengubah builder bersama jakartaFn, sehingga
+// createPartner & createTransaction ikut mendapat timeout/secret ini.
+// exports.sendPaymentReminders = jakartaFn
+//   .runWith({ timeoutSeconds: 300, secrets: QISCUS_SECRETS })
+exports.sendPaymentReminders = jakartaQiscusFn({ timeoutSeconds: 300 })
   // [lama] .pubsub.schedule("every 24 hours")
   .pubsub.schedule("*/30 5-22 * * *")
   .timeZone("Asia/Jakarta")
@@ -1847,3 +1850,8 @@ exports.createTransaction = jakartaFn.https.onCall(async (data, context) => {
     throw new functions.https.HttpsError("internal", e.message);
   }
 });
+
+// API untuk carramica.com (API key) + halaman "Integrasi API" di ERM
+const { ermApi, integrasiApiAdmin } = require("./src/api/ermApi");
+exports.ermApi = ermApi;
+exports.integrasiApiAdmin = integrasiApiAdmin;
