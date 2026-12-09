@@ -214,7 +214,19 @@ Isi \`data\` sama seperti respons \`POST\` (tanpa \`subtotal\`, \`discount\`, \`
 | \`expire\` | link kedaluwarsa (7 hari) |
 | \`cancel\`, \`deny\`, \`failure\` | batal / ditolak |
 
-\`order_status\`: \`pending\` → \`processing\` (setelah lunas) → dst. sesuai proses di ERM. Per sub-order: \`status\` dan \`tracking_number\` (resi) jika sudah ada.
+\`order_status\` (per invoice): \`pending\` → \`processing\` (setelah lunas).
+
+\`sub_orders[].status\` (per penerima), sama dengan kolom Order Status di ERM:
+
+| \`status\` | Arti |
+|---|---|
+| \`pending\` | belum dibayar |
+| \`processing\` | sudah lunas, sedang disiapkan |
+| \`sent\` | sudah dikirim, \`tracking_number\` (resi) terisi |
+| \`cancel\` | pengiriman ke penerima ini dibatalkan |
+| \`refund\` | dana untuk penerima ini dikembalikan |
+
+Tampilkan status ke pembeli per penerima dari \`sub_orders[].status\`, bukan dari \`payment_status\` saja. \`courier\` berisi persis teks yang dikirim website saat membuat order, jadi kirim nama layanan sama seperti yang dipilih pembeli (mis. "SAP Regular Service").
 
 Polling: cek saat pembeli membuka halaman status / kembali dari Midtrans, atau paling sering tiap 1 menit per order. Jangan polling semua order terus-menerus.
 

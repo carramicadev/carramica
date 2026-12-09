@@ -540,13 +540,15 @@ const requestHash = (input) =>
 
 const orderView = (id, o) => {
   const paymentStatus = o.paymentStatus || "pending";
+  const paid = paymentStatus === "settlement" || paymentStatus === "capture";
+  const orderStatus = o.orderStatus || "pending";
   return {
     order_id: id,
     invoice_id: o.invoice_id || id,
     external_order_no: o.api?.externalOrderNo || null,
     payment_status: paymentStatus,
-    paid: paymentStatus === "settlement" || paymentStatus === "capture",
-    order_status: o.orderStatus || "pending",
+    paid,
+    order_status: orderStatus,
     total: Number(o.totalAfterDiskonDanOngkir) || 0,
     payment_url: o.midtrans?.redirect_url || null,
     created_at: toIso(o.createdAt),
@@ -556,7 +558,10 @@ const orderView = (id, o) => {
       recipient_index: i,
       sub_order_id: s.orderId || s.ordId || null,
       courier: s.kurirService || s.kurir || null,
-      status: s.orderStatus || "pending",
+      // A sub-order only gets its own orderStatus from a staff action in ERM
+      // (sent / cancel / refund). Until then it follows the invoice, the same
+      // way the /orders table shows it ("processing" once paid).
+      status: s.orderStatus || (paid ? "processing" : orderStatus),
       tracking_number: s.resi || null,
     })),
   };
@@ -1054,6 +1059,7 @@ exports._internal = {
   totalsOf,
   midtransItems,
   productView,
+  orderView,
   defaultShippingDate,
   route,
   handleRequest,
