@@ -42,6 +42,24 @@ export const buildApiDocs = ({
 - Simpan sebagai secret di server (env var server MCP, atau mis. Cloudflare: \`wrangler secret put ERM_API_KEY\`). Untuk uji coba pakai key test, untuk production pakai key live.
 - API key dibuat di ERM: menu nama user → **Integrasi API** → tab **API Key**. Key hanya tampil **sekali** saat dibuat. Jika bocor: cabut di halaman yang sama, lalu buat yang baru.
 
+### Cara membayar order di testing
+
+Di testing, link pembayaran adalah Xendit **test mode** (alamatnya \`https://dev.xen.to/...\`). Tidak ada uang sungguhan dan tidak perlu transfer: pembayaran **disimulasikan** di halaman itu.
+
+1. Buat order lewat \`POST /v1/orders\` dengan key \`erm_test_\`, lalu buka \`payment_url\` dari respons di browser.
+2. Pilih **Virtual Account** → **Select Virtual Account** → **BCA Virtual Account**.
+3. Klik **Pay with BCA Virtual Account**. Halaman menampilkan nomor VA dan tombol **Simulate success** (tombol ini hanya ada di test mode).
+4. Klik **Simulate success**. Pembayaran langsung dianggap lunas.
+5. Tunggu beberapa detik, lalu cek \`GET /v1/orders/{order_id}\`: \`paid: true\`, \`payment_status: "settlement"\`, \`order_status: "processing"\`, dan semua \`sub_orders[].status\` = \`processing\`. Stok di ERM berkurang pada saat ini.
+6. Jika \`buyer.phone\` ada di whitelist, pembeli juga menerima WhatsApp "pembayaran diterima".
+
+Catatan testing:
+
+- Order yang dibatalkan staf di ERM: link menampilkan "This page is no longer available" dan \`payment_status\` = \`cancel\`.
+- Link berlaku 7 hari; setelah itu \`payment_status\` = \`expire\`.
+- Mau mengetes WhatsApp? Minta admin ERM menambahkan nomor HP Anda di **Integrasi API → tab API Key → Nomor WhatsApp Testing** (ERM testing), lalu pakai nomor itu sebagai \`buyer.phone\`. Nomor lain tidak dikirimi WhatsApp di testing.
+- Di **production** tidak ada tombol simulasi: pembeli membayar sungguhan dengan metode yang dipilihnya.
+
 ## 3. Autentikasi
 
 Setiap request wajib membawa header:
@@ -339,7 +357,7 @@ if (status.paid) { /* tampilkan "Pembayaran diterima" */ }
 
 ## 13. Checklist sebelum go-live
 
-1. Uji semua alur di **testing** dengan key \`erm_test_\` dan nomor whitelist: produk, order sukses, harga beda dari ERM (409 \`PRICE_MISMATCH\`), stok kurang (409), retry dengan \`external_order_no\` sama, bayar di Xendit test mode, cek status \`settlement\`.
+1. Uji semua alur di **testing** dengan key \`erm_test_\` dan nomor whitelist: produk, order sukses, harga beda dari ERM (409 \`PRICE_MISMATCH\`), stok kurang (409), retry dengan \`external_order_no\` sama, bayar di Xendit test mode (lihat **Cara membayar order di testing**), cek status \`settlement\`.
 2. Pastikan semua SKU yang ditawarkan ada di \`GET /v1/products\` production dan harga selalu diambil dari sana.
 3. Pastikan sistem pemesanan tidak mengirim reminder pembayaran sendiri.
 4. Ganti env production: \`ERM_API_BASE_URL\` = URL production, \`ERM_API_KEY\` = key \`erm_live_\`.
