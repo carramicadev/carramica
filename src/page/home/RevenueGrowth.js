@@ -15,6 +15,7 @@ import { collection, doc, onSnapshot } from "firebase/firestore";
 import { differenceInDays, format, parseISO } from "date-fns";
 import { firestore } from "../../FirebaseFrovider";
 import Loading from "../../components/Loading";
+import { paidAtIso } from "../orders/paymentInfo";
 import { Card, Col, Row } from "react-bootstrap";
 import { JournalX } from "react-bootstrap-icons";
 
@@ -67,7 +68,7 @@ const RevenueGrowth = () => {
     );
     settlementOrders.forEach((order) => {
       const settlementTime =
-        order?.midtransRes?.settlement_time ||
+        paidAtIso(order) ||
         (order?.createdAt?.seconds
           ? new Date(order.createdAt.seconds * 1000).toISOString()
           : null);

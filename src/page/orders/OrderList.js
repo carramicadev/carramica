@@ -32,7 +32,6 @@ import {
   doc,
   updateDoc,
   serverTimestamp,
-  setDoc,
   Timestamp,
   where,
   deleteDoc,
@@ -68,6 +67,7 @@ import DatePicker from "react-datepicker";
 import { set } from "date-fns";
 import { FilterDialog } from "./FilterOrdersDialog";
 import { httpsCallable } from "firebase/functions";
+import { paymentLink, paidAtText, dueDateText } from "./paymentInfo";
 import { useSnackbar } from "notistack";
 import { FilterColumnDialog } from "./FilterColumnDialog";
 import { useAuth } from "../../AuthContext";
@@ -79,6 +79,7 @@ import DialogSendWA from "./DialogSendWA";
 import EditOrders from "./DialogEditOrder";
 import Layout from "../../components/Layout";
 import DialogEditShipDate from "./DialogEditShippingDate";
+import DialogRefund from "./DialogRefund";
 import { typesense } from "../../typesense";
 import Loading from "../../components/Loading";
 import PopoverListExample from "./PopupInvoice";
@@ -86,6 +87,12 @@ import DialogAddKuitansi from "./DialogAddKuitansi";
 import GetDateTimestamp from "./GetDateTimestamp";
 import DateRangePicker from "./DatePicker";
 import { lineDiscount } from "./orderTotals";
+
+// Dedicated courier label for the table and labels. A service that already
+// starts with "Dedicated" (pick up at the store, sent as "Dedicated" by the
+// API) is shown as is instead of "Dedicated-Dedicated".
+const dedicatedLabel = (service) =>
+  /^dedicated\b/i.test(String(service).trim()) ? String(service).trim() : `Dedicated-${service}`;
 
 const OrderList = () => {
   const { currentUser } = useAuth();
@@ -595,14 +602,14 @@ const OrderList = () => {
         // quantity: ord?.products?.map(prod => `${prod?.quantity}, `),
         createdAt: item?.createdAt,
         paymentStatus: item?.paymentStatus,
-        paidAt: item?.midtransRes?.settlement_time,
-        dueDate: item?.midtransRes?.expiry_time,
+        paidAt: paidAtText(item),
+        dueDate: dueDateText(item),
         discount: allDiscount,
         grossRevenue: calculate,
         kurir: ord?.kurirService?.courier_name
           ? ord?.kurirService?.courier_name
           : ord?.kurirService
-          ? `Dedicated-${ord?.kurirService}`
+          ? dedicatedLabel(ord?.kurirService)
           : ord?.kurir,
         kurirType: ord?.kurir,
         resi: ord?.resi,
@@ -620,7 +627,7 @@ const OrderList = () => {
         isInvWASent: item?.isInvWASent,
         isResiWASent: ord?.isResiWASent,
         isResiSentToWASender: ord?.isResiSentToWASender,
-        link: item?.midtrans?.redirect_url,
+        link: paymentLink(item),
         harga: item?.totalHargaProduk + item?.totalOngkir,
         ordId: ord?.orderId ?? ord?.ordId,
         // orders created through the ERM API (carramica.com) have no userId
@@ -702,14 +709,14 @@ const OrderList = () => {
         // quantity: ord?.products?.map(prod => `${prod?.quantity}, `),
         createdAt: item?.createdAt,
         paymentStatus: item?.paymentStatus,
-        paidAt: item?.midtransRes?.settlement_time,
-        dueDate: item?.midtransRes?.expiry_time,
+        paidAt: paidAtText(item),
+        dueDate: dueDateText(item),
         discount: allDiscount,
         grossRevenue: calculate,
         kurir: ord?.kurirService?.courier_name
           ? ord?.kurirService?.courier_name
           : ord?.kurirService
-          ? `Dedicated-${ord?.kurirService}`
+          ? dedicatedLabel(ord?.kurirService)
           : ord?.kurir,
         kurirType: ord?.kurir,
         resi: ord?.resi,
@@ -727,7 +734,7 @@ const OrderList = () => {
         isInvWASent: item?.isInvWASent,
         isResiWASent: ord?.isResiWASent,
         isResiSentToWASender: ord?.isResiSentToWASender,
-        link: item?.midtrans?.redirect_url,
+        link: paymentLink(item),
         harga: item?.totalHargaProduk + item?.totalOngkir,
         ordId: ord?.orderId ?? ord?.ordId,
         // orders created through the ERM API (carramica.com) have no userId
@@ -1001,85 +1008,32 @@ const OrderList = () => {
     // setData(data.filter((row) => row.id !== id));
   };
 
-  // cancel
+  // cancel: the backend cancels the payment link and marks the order cancel.
+  // If the customer paid a moment ago it refuses (alreadyPaid) and records the
+  // payment instead.
   const handleCancelOrder = async (id) => {
-    if (window.confirm(` apakah anda yakin ingin mengcancel order ${id}?`)) {
-      try {
-        // ============================================================
-        // CANCEL ORDER STOCK - Call backend to cancel stock reservation
-        // This will: Pesanan -qty, Tersedia +qty
-        // ============================================================
-        try {
-          const cancelOrderStock = httpsCallable(functions, "cancelOrderStock");
-          await cancelOrderStock({ orderId: id });
-          console.log("Stock reservation cancelled for order:", id);
-        } catch (cancelStockError) {
-          console.error("Failed to cancel stock reservation:", cancelStockError);
-        }
-        
-        const cancelOrder = httpsCallable(functions, "cancelOrder");
-        const result = await cancelOrder({
-          id: id,
-        });
-        // const deleteLink = httpsCallable(functions, 'deletePaymentLink');
-        // const resultLink = await deleteLink({
-
-        //   id: id,
-
-        // });
-        // console.log(resultLink)
-        await setDoc(
-          doc(firestore, "orders", id),
-          {
-            paymentStatus: "cancel",
-            orderStatus: "cancel",
-          },
-          { merge: true }
+    if (!window.confirm(` apakah anda yakin ingin mengcancel order ${id}?`)) return;
+    try {
+      const cancelOrder = httpsCallable(functions, "cancelOrder");
+      const { data } = await cancelOrder({ id });
+      if (data?.alreadyPaid) {
+        enqueueSnackbar(
+          `Order ${id} ternyata sudah dibayar, jadi tidak dicancel. Gunakan Refund bila perlu.`,
+          { variant: "warning", autoHideDuration: 8000 }
         );
-
+      } else {
         enqueueSnackbar(`Order berhasil dicancel!.`, { variant: "success" });
-      } catch (e) {
-        enqueueSnackbar(`Order gagal dicancel!.`, { variant: "error" });
-
-        console.log(e.message);
       }
-    } else {
+      setUpdate((prevValue) => !prevValue);
+    } catch (e) {
+      enqueueSnackbar(`Order gagal dicancel: ${e.message}`, { variant: "error" });
+      console.log(e.message);
     }
   };
 
-  // refund
-  const handleRefundOrder = async (id) => {
-    if (window.confirm(` apakah anda yakin ingin refund order ${id}?`)) {
-      try {
-        // ============================================================
-        // CANCEL ORDER STOCK - Call backend to cancel stock reservation
-        // This will: Pesanan -qty, Tersedia +qty
-        // ============================================================
-        try {
-          const cancelOrderStock = httpsCallable(functions, "cancelOrderStock");
-          await cancelOrderStock({ orderId: id });
-          console.log("Stock reservation cancelled for refund order:", id);
-        } catch (cancelStockError) {
-          console.error("Failed to cancel stock reservation:", cancelStockError);
-        }
-        
-        await setDoc(
-          doc(firestore, "orders", id),
-          {
-            paymentStatus: "refund",
-            orderStatus: "refund",
-          },
-          { merge: true }
-        );
-        enqueueSnackbar(`Order berhasil dicancel!.`, { variant: "success" });
-      } catch (e) {
-        enqueueSnackbar(`Order gagal dicancel!.`, { variant: "error" });
-
-        console.log(e.message);
-      }
-    } else {
-    }
-  };
+  // refund: opens DialogRefund (amount + note), backend refundOrder
+  const [refundDialog, setRefundDialog] = useState({ open: false, id: "" });
+  const handleRefundOrder = (id) => setRefundDialog({ open: true, id });
   // header
   // console.log(mapData?.length)
   // popupevers
@@ -2426,6 +2380,11 @@ const OrderList = () => {
       <DialogEditShipDate
         show={editShipDateDialog}
         handleClose={() => setEditShipDateDialog({ open: false, id: "" })}
+      />
+      <DialogRefund
+        show={refundDialog}
+        handleClose={() => setRefundDialog({ open: false, id: "" })}
+        onDone={() => setUpdate((prevValue) => !prevValue)}
       />
       <DialogAddKuitansi
         show={dialogAddKuitansi}

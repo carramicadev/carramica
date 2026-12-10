@@ -86,7 +86,6 @@ export default function IntegrasiApi() {
     () =>
       buildApiDocs({
         limits: overview?.limits,
-        maxAutoDiscountPercent: overview?.maxAutoDiscountPercent,
       }),
     [overview]
   );
@@ -220,12 +219,12 @@ export default function IntegrasiApi() {
                     {isLive ? (
                       <>
                         Ini ERM <strong>production</strong>. Key dari halaman ini (<code>erm_live_</code>) membuat order dan
-                        link Midtrans <strong>sungguhan</strong> dan mengirim WhatsApp ke pembeli.
+                        link pembayaran Xendit <strong>sungguhan</strong> dan mengirim WhatsApp ke pembeli.
                       </>
                     ) : (
                       <>
-                        Ini ERM <strong>testing</strong>. Key dari halaman ini (<code>erm_test_</code>) memakai Midtrans
-                        sandbox, dan WhatsApp hanya dikirim ke nomor di whitelist di bawah.
+                        Ini ERM <strong>testing</strong>. Key dari halaman ini (<code>erm_test_</code>) memakai Xendit
+                        test mode, dan WhatsApp hanya dikirim ke nomor di whitelist di bawah.
                       </>
                     )}
                   </p>

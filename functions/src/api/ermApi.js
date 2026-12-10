@@ -1,15 +1,15 @@
-// ERM public API for carramica.com (and other trusted servers).
+// ERM API for trusted servers (WhatsApp agent / MCP, carramica.com).
 //
 //   GET  /v1/products              Live products (price, stock, weight, size)
 //   GET  /v1/products/:sku         one Live product
-//   POST /v1/orders                create an order (Midtrans link + WhatsApp)
+//   POST /v1/orders                create an order (Xendit payment link + WhatsApp)
 //   GET  /v1/orders/:orderId       payment / order status (API orders only)
 //   GET  /v1/orders?external_order_no=...
 //
 // Auth: "Authorization: Bearer erm_test_..." (only in the testing project
 // charamica-8bb03) or "erm_live_..." (only in carramica-prod).
-// Keys are never stored: only HMAC-SHA256(API_KEY_PEPPER, key). Firestore rules
-// currently allow public reads, so nothing stored here may be secret or PII.
+// Keys are never stored: only HMAC-SHA256(API_KEY_PEPPER, key). The api*
+// collections are closed to the web app by firestore.rules (server only).
 //
 // Key management for the "Integrasi API" page: callable integrasiApiAdmin,
 // allowed only for OWNER_EMAIL (checked here, server side).
@@ -17,7 +17,6 @@
 const crypto = require("crypto");
 const functions = require("firebase-functions");
 const admin = require("firebase-admin");
-const midtransClient = require("midtrans-client");
 const {
   QISCUS_SECRETS,
   TEMPLATES,
@@ -31,6 +30,7 @@ const {
   getWaWhitelist,
   clearWaWhitelistCache,
 } = require("../services/qiscusWA");
+const { XENDIT_SECRETS, createPaymentLink, paymentUrl } = require("../services/xendit");
 
 const REGION = "asia-southeast2";
 const OWNER_EMAIL = "carramicadev@gmail.com";
@@ -40,10 +40,8 @@ const API_VERSION = "v1";
 const SCOPES = ["products:read", "orders:write", "orders:read"];
 const MAX_ACTIVE_KEYS = 5;
 
-// Price rule: without a saved "Harga Website", a website price may be at most
-// 20% below the ERM price (never above it). Accepted prices are saved as
-// hargaWebsite with hargaWebsiteAuto = true ("perlu dicek").
-const MAX_AUTO_DISCOUNT = 0.2;
+// Price rule: every item must be sold at exactly the ERM price (product
+// `harga`). No discount, no markup, no separate website price.
 
 const LIMITS = {
   requestsPerMinute: 120, // per key, all endpoints
@@ -140,25 +138,18 @@ const defaultShippingDate = (now = new Date()) => {
 // ---------------------------------------------------------------------------
 // products
 
-// Harga Website only counts when it is set and not above the normal price.
-const effectivePrice = (p) => {
-  const website = Number(p.hargaWebsite);
-  return website > 0 && website <= Number(p.harga) ? website : Number(p.harga);
-};
+// The only selling price: the ERM price (Harga Jual).
+const ermPrice = (p) => Math.round(Number(p.harga) || 0);
 
 const productView = (p) => {
-  const normal = Number(p.harga) || 0;
-  const price = effectivePrice(p) || 0;
+  const price = ermPrice(p);
   const stock = Math.max(0, Math.floor(Number(p.stok) || 0));
   return {
     sku: p.sku,
     name: p.nama || "",
-    normal_price: normal,
-    website_price: Number(p.hargaWebsite) > 0 ? Number(p.hargaWebsite) : null,
     price,
-    discount: Math.max(0, normal - price),
     stock,
-    available: stock > 0,
+    available: stock > 0 && price > 0,
     weight_gram: Number(p.weight) || 0,
     dimensions_cm: {
       length: Number(p.length) || 0,
@@ -353,7 +344,7 @@ const validateOrderBody = (body) => {
       const price = toInt(item.price);
       if (!sku || sku.length > 100) err(`${at}.items[${j}].sku`, "wajib");
       if (!(quantity >= 1 && quantity <= 1000)) err(`${at}.items[${j}].quantity`, "bilangan bulat 1 - 1000");
-      if (!(price >= 0)) err(`${at}.items[${j}].price`, "wajib, harga satuan final (rupiah, bilangan bulat) yang dilihat pembeli");
+      if (!(price >= 0)) err(`${at}.items[${j}].price`, "wajib, harga satuan = harga ERM dari GET /v1/products (rupiah, bilangan bulat)");
       return { sku, quantity, price };
     });
     return out;
@@ -365,11 +356,10 @@ const validateOrderBody = (body) => {
   return { externalNo, buyer, shippingDate, notes, expectedTotal, recipients };
 };
 
-// Decide the price of every line. Returns lines with ERM product data plus the
-// list of products whose hargaWebsite should be saved (auto, "perlu dicek").
+// Check every line: known SKU, Live, priced, and sent at exactly the ERM
+// price. Collects all problems so the caller can fix them in one go.
 const priceOrder = (input, products) => {
   const problems = [];
-  const autoPrice = {}; // sku -> accepted website price
   const qtyBySku = {};
 
   input.recipients.forEach((r, i) =>
@@ -384,44 +374,22 @@ const priceOrder = (input, products) => {
         problems.push({ field: at, sku: item.sku, code: "PRODUCT_UNAVAILABLE", message: `status produk di ERM: ${p.status || "-"}` });
         return;
       }
+      const price = ermPrice(p);
+      if (price <= 0) {
+        problems.push({ field: at, sku: item.sku, code: "PRODUCT_UNAVAILABLE", message: "harga produk belum diisi di ERM" });
+        return;
+      }
       qtyBySku[item.sku] = (qtyBySku[item.sku] || 0) + item.quantity;
-
-      const normal = Number(p.harga) || 0;
-      const website = Number(p.hargaWebsite) > 0 ? Number(p.hargaWebsite) : null;
-      const prices = { sent_price: item.price, normal_price: normal, website_price: website };
-
-      if (website !== null) {
-        if (website > normal) {
-          problems.push({ field: at, sku: item.sku, code: "PRICE_CONFIG_INVALID", message: "Harga Website di ERM lebih tinggi dari harga normal; hubungi tim ERM", ...prices });
-          return;
-        }
-        if (item.price !== website) {
-          problems.push({ field: at, sku: item.sku, code: "PRICE_MISMATCH", message: "harga berbeda dengan Harga Website di ERM", ...prices });
-        }
-        return;
-      }
-      if (item.price === normal) return;
-      if (item.price > normal) {
-        problems.push({ field: at, sku: item.sku, code: "PRICE_ABOVE_NORMAL", message: "harga lebih tinggi dari harga ERM", ...prices });
-        return;
-      }
-      const minimum = Math.ceil(normal * (1 - MAX_AUTO_DISCOUNT));
-      if (item.price < minimum) {
+      if (item.price !== price) {
         problems.push({
           field: at,
           sku: item.sku,
-          code: "PRICE_TOO_LOW",
-          message: `harga lebih dari ${MAX_AUTO_DISCOUNT * 100}% di bawah harga ERM (minimal ${minimum}). Isi Harga Website di ERM dulu.`,
-          ...prices,
-          minimum_price: minimum,
+          code: "PRICE_MISMATCH",
+          message: `harga harus sama dengan harga ERM (${price})`,
+          sent_price: item.price,
+          erm_price: price,
         });
-        return;
       }
-      if (autoPrice[item.sku] !== undefined && autoPrice[item.sku] !== item.price) {
-        problems.push({ field: at, sku: item.sku, code: "PRICE_INCONSISTENT", message: "SKU yang sama dikirim dengan harga berbeda", ...prices });
-        return;
-      }
-      autoPrice[item.sku] = item.price;
     })
   );
 
@@ -438,24 +406,22 @@ const priceOrder = (input, products) => {
     const code = codes.length === 1 ? codes[0] : "ORDER_REJECTED";
     throw new ApiError(status, code, "Order ditolak: cek details (harga/stok terbaru ada di GET /v1/products).", problems);
   }
-  return { autoPrice };
 };
 
-// Build the ERM sub-orders exactly like AddOrder does. The website price is
-// recorded as an "Rp" discount on the normal ERM price.
+// Build the ERM sub-orders exactly like AddOrder does. Prices are the ERM
+// price (checked in priceOrder), so there is no discount.
 const buildSubOrders = (input, products, osIds) =>
   input.recipients.map((r, i) => {
     const productLines = r.items.map((item) => {
       const p = products[item.sku];
-      const normal = Number(p.harga) || 0;
-      const discount = (normal - item.price) * item.quantity;
+      const price = ermPrice(p);
       return {
         nama: p.nama || item.sku,
         quantity: item.quantity,
-        price: normal,
-        discount,
+        price,
+        discount: 0,
         discount_type: "Rp",
-        amount: item.price * item.quantity,
+        amount: price * item.quantity,
         weight: Number(p.weight) || 0,
         height: Number(p.height) || 0,
         width: Number(p.width) || 0,
@@ -492,38 +458,6 @@ const totalsOf = (subOrders) => {
   return { subTotal, discount, shipping, total: subTotal - discount + shipping };
 };
 
-// Same item_details layout as AddOrder (sum must equal gross_amount).
-const midtransItems = (subOrders, shipping) => {
-  const items = [];
-  subOrders.forEach((o) =>
-    o.products.forEach((l) => {
-      items.push({ name: l.nama.slice(0, 40), id: l.sku.slice(0, 50), price: l.price, quantity: l.quantity });
-      if (l.discount > 0) {
-        items.push({ name: `discount-${l.nama.slice(0, 40)}`, id: l.sku.slice(0, 50), price: -l.discount, quantity: 1 });
-      }
-    })
-  );
-  if (shipping > 0) items.push({ name: "ongkir", id: "ongkir", price: shipping, quantity: 1 });
-  return items;
-};
-
-// Same Midtrans settings as the createOrder callable.
-const createMidtransTransaction = async ({ orderId, amount, items, customer }) => {
-  const config = functions.config();
-  const snap = new midtransClient.Snap({
-    isProduction: config?.environment?.status === "prod",
-    serverKey: config?.midtrans?.server?.key,
-    clientKey: config?.midtrans?.client?.key,
-  });
-  return snap.createTransaction({
-    transaction_details: { order_id: `ORDER_${orderId}`, gross_amount: amount },
-    credit_card: { secure: true },
-    item_details: items,
-    customer_details: customer,
-    page_expiry: { duration: 7, unit: "days" },
-  });
-};
-
 const getIntegrationSettings = async () => {
   const snap = await db().doc(WHITELIST_DOC).get();
   return snap.exists ? snap.data() : {};
@@ -550,7 +484,7 @@ const orderView = (id, o) => {
     paid,
     order_status: orderStatus,
     total: Number(o.totalAfterDiskonDanOngkir) || 0,
-    payment_url: o.midtrans?.redirect_url || null,
+    payment_url: paymentUrl(o),
     created_at: toIso(o.createdAt),
     paid_at: toIso(o.paidDate),
     shipping_date: o.shippingDate?.toDate ? ymd(jakartaParts(o.shippingDate.toDate())) : null,
@@ -637,7 +571,7 @@ const createOrder = async (body, apiKey, logCtx) => {
       // "creating" but the order already has its payment link: the attempt
       // finished and only the final bookkeeping failed -> treat as created.
       const order = existing.orderId ? await db().collection("orders").doc(existing.orderId).get() : null;
-      if (order?.exists && order.data().midtrans?.redirect_url && existing.requestHash === fingerprint) {
+      if (order?.exists && paymentUrl(order.data()) && existing.requestHash === fingerprint) {
         logCtx.orderId = existing.orderId;
         return { status: 200, body: { data: orderView(order.id, order.data()), idempotent_replay: true } };
       }
@@ -650,7 +584,7 @@ const createOrder = async (body, apiKey, logCtx) => {
   try {
     const skus = input.recipients.flatMap((r) => r.items.map((i) => i.sku));
     const products = await findProductsBySku(skus);
-    const { autoPrice } = priceOrder(input, products);
+    priceOrder(input, products);
 
     // Totals are checked before a number is taken, so rejected orders leave no
     // gap in the invoice numbers.
@@ -660,7 +594,6 @@ const createOrder = async (body, apiKey, logCtx) => {
     if (input.expectedTotal !== null && input.expectedTotal !== totals.total) {
       throw new ApiError(409, "TOTAL_MISMATCH", `Total di ERM ${totals.total}, berbeda dengan expected_total ${input.expectedTotal}.`, {
         subtotal: totals.subTotal,
-        discount: totals.discount,
         shipping_cost: totals.shipping,
         total: totals.total,
       });
@@ -729,19 +662,15 @@ const createOrder = async (body, apiKey, logCtx) => {
 
     let payment;
     try {
-      const customer = { first_name: input.buyer.name, last_name: "", phone: input.buyer.phone };
-      if (input.buyer.email) customer.email = input.buyer.email;
-      payment = await createMidtransTransaction({
-        orderId: invoiceId,
+      payment = await createPaymentLink({
+        invoiceId,
         amount: totals.total,
-        items: midtransItems(subOrders, totals.shipping),
-        customer,
+        description: `Pembayaran Carramica ${invoiceId}`,
       });
     } catch (e) {
-      console.error(`[ermApi] Midtrans gagal untuk ${invoiceId}:`, e.message);
-      throw new ApiError(502, "PAYMENT_PROVIDER_ERROR", "Gagal membuat link pembayaran Midtrans. Order tidak dibuat, silakan coba lagi.");
+      console.error(`[ermApi] Xendit gagal untuk ${invoiceId}:`, e.message);
+      throw new ApiError(502, "PAYMENT_PROVIDER_ERROR", "Gagal membuat link pembayaran. Order tidak dibuat, silakan coba lagi.");
     }
-    const midtrans = { redirect_url: payment.redirect_url, token: payment.token };
 
     // WhatsApp "link pembayaran" (same template as AddOrder). Never blocks.
     let whatsapp = { sent: false };
@@ -749,7 +678,7 @@ const createOrder = async (body, apiKey, logCtx) => {
       const res = await sendQiscusTemplate({
         to: input.buyer.phone,
         template: TEMPLATES.linkPembayaran,
-        params: [input.buyer.name, formatRupiah(totals.total), midtrans.redirect_url],
+        params: [input.buyer.name, formatRupiah(totals.total), payment.url],
       });
       whatsapp = res?.skipped ? { sent: false, reason: res.reason } : { sent: true };
     } catch (e) {
@@ -757,13 +686,13 @@ const createOrder = async (body, apiKey, logCtx) => {
       whatsapp = { sent: false, reason: "send_failed" };
     }
 
-    await orderRef.set({ midtrans, isInvWASent: whatsapp.sent }, { merge: true });
+    await orderRef.set({ payment, isInvWASent: whatsapp.sent }, { merge: true });
     orderRef = null; // from here on the order stays, even if a later step fails
     committed = true;
 
     const followUps = [
       db().doc("settings/counter/orders/counter").set({ totalOrder: FieldValue.increment(subOrders.length) }, { merge: true }),
-      db().collection("orders-backup").doc(invoiceId).set({ ...orderDoc, midtrans, isInvWASent: whatsapp.sent }, { merge: true }),
+      db().collection("orders-backup").doc(invoiceId).set({ ...orderDoc, payment, isInvWASent: whatsapp.sent }, { merge: true }),
       db().collection("contact").doc(input.buyer.phone).set({
         createdAt: FieldValue.serverTimestamp(),
         nama: input.buyer.name,
@@ -780,21 +709,6 @@ const createOrder = async (body, apiKey, logCtx) => {
           type: "receiver",
         })
       ),
-      // Website price accepted within the 20% rule -> save as Harga Website
-      // (only if still empty) and flag it "perlu dicek" in ERM.
-      ...Object.entries(autoPrice).map(([sku, price]) => {
-        const productRef = db().collection("product").doc(products[sku].id);
-        return db().runTransaction(async (tx) => {
-          const s = await tx.get(productRef);
-          if (Number(s.data()?.hargaWebsite) > 0) return;
-          tx.update(productRef, {
-            hargaWebsite: price,
-            hargaWebsiteAuto: true,
-            hargaWebsiteAutoAt: FieldValue.serverTimestamp(),
-            hargaWebsiteAutoOrderId: invoiceId,
-          });
-        });
-      }),
     ];
     const results = await Promise.allSettled(followUps);
     results
@@ -809,12 +723,10 @@ const createOrder = async (body, apiKey, logCtx) => {
       status: 201,
       body: {
         data: {
-          ...orderView(invoiceId, { ...orderDoc, midtrans, createdAt: Timestamp.now() }),
+          ...orderView(invoiceId, { ...orderDoc, payment, createdAt: Timestamp.now() }),
           subtotal: totals.subTotal,
-          discount: totals.discount,
           shipping_cost: totals.shipping,
           whatsapp,
-          website_price_saved: Object.entries(autoPrice).map(([sku, price]) => ({ sku, website_price: price })),
         },
       },
     };
@@ -952,7 +864,6 @@ const adminActions = {
       baseUrl: baseUrl(),
       scopes: SCOPES,
       limits: LIMITS,
-      maxAutoDiscountPercent: MAX_AUTO_DISCOUNT * 100,
       keys: keys.docs.map(keyView),
       logs: logs.docs.map((d) => {
         const l = d.data();
@@ -1042,7 +953,7 @@ const handleAdmin = async (data, context) => {
 // Fresh builders: runWith() mutates the builder it is called on.
 exports.ermApi = functions
   .region(REGION)
-  .runWith({ secrets: [...QISCUS_SECRETS, PEPPER_SECRET], timeoutSeconds: 60, memory: "256MB" })
+  .runWith({ secrets: [...QISCUS_SECRETS, ...XENDIT_SECRETS, PEPPER_SECRET], timeoutSeconds: 60, memory: "256MB" })
   .https.onRequest(handleRequest);
 
 exports.integrasiApiAdmin = functions
@@ -1057,7 +968,6 @@ exports._internal = {
   priceOrder,
   buildSubOrders,
   totalsOf,
-  midtransItems,
   productView,
   orderView,
   defaultShippingDate,
@@ -1067,5 +977,4 @@ exports._internal = {
   hashKey,
   getWaWhitelist,
   LIMITS,
-  MAX_AUTO_DISCOUNT,
 };
