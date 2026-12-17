@@ -422,7 +422,6 @@ const midtransSnap = () => {
     clientKey: config.midtrans?.client?.key,
   });
 };
-const MIDTRANS_PAID = ["settlement", "capture"];
 
 exports.cancelOrder = functions
   .region("asia-southeast2")
@@ -459,7 +458,10 @@ exports.cancelOrder = functions
         const status = await midtransSnap()
           .transaction.status(`ORDER_${data.id}`)
           .catch(() => null);
-        if (MIDTRANS_PAID.includes(status?.transaction_status)) {
+        if (isMidtransPaid(status)) {
+          // paid just before the click: make sure ERM records the payment
+          const paidOrder = order ? await applyMidtransPaid(orderRef, status) : null;
+          if (paidOrder) await sendPaymentReceivedWA(paidOrder, data.id, "midtrans");
           return { alreadyPaid: true };
         }
         await midtransSnap()
@@ -566,6 +568,68 @@ const sendPaymentReceivedWA = async (dataOrder, orderId, source) => {
 
 // after payment (Midtrans). Kept only for older orders whose Midtrans link is
 // still open; new orders are paid through Xendit (xenditWebhook below).
+// Midtrans: when is a notification a successful payment?
+// - settlement: paid (bank transfer, e-wallet, QRIS, and cards one day later)
+// - capture + fraud_status accept: a card payment that went through. Midtrans
+//   sends "settlement" for it later (usually the next day), so a card order
+//   would otherwise look unpaid until then.
+const MIDTRANS_REFUND_STATUSES = ["refund", "partial_refund", "chargeback", "partial_chargeback"];
+const isMidtransPaid = (n) =>
+  n?.transaction_status === "settlement" ||
+  (n?.transaction_status === "capture" && n?.fraud_status === "accept");
+// An order counts as processed when this handler already ran the paid steps
+// (midtransPaidAt), the Xendit webhook did (stockDeductedAt), or the code
+// before it did (paidDate with settlement, or refunded afterwards in ERM).
+const midtransAlreadyProcessed = (order) =>
+  !!order?.midtransPaidAt ||
+  !!order?.stockDeductedAt ||
+  (!!order?.paidDate && ["settlement", "refund"].includes(order?.paymentStatus));
+
+// Runs the paid steps for an order exactly once: status, stock, counters.
+// Returns the order data when it ran now, null when it already ran before.
+const applyMidtransPaid = async (orderDoc, notification) =>
+  firestore.runTransaction(async (tx) => {
+    const snap = await tx.get(orderDoc);
+    const order = snap.data();
+    if (!order || midtransAlreadyProcessed(order)) return null;
+    const now = Timestamp.now();
+    tx.set(
+      orderDoc,
+      {
+        ...(order.kuitansi ? {} : { paymentStatus: "settlement" }),
+        midtransRes: notification,
+        paidDate: now,
+        midtransPaidAt: now,
+        orderStatus: "processing",
+      },
+      { merge: true }
+    );
+    const qtyByProduct = {};
+    (order.orders || []).forEach((sub) =>
+      (sub.products || []).forEach((prod) => {
+        if (!prod?.id) return;
+        qtyByProduct[prod.id] = (qtyByProduct[prod.id] || 0) + (Number(prod.quantity) || 0);
+      })
+    );
+    Object.entries(qtyByProduct).forEach(([id, qty]) => {
+      tx.set(
+        firestore.doc(`product/${id}`),
+        { updatedAt: now, stok: FieldValue.increment(-qty), qty_sold: FieldValue.increment(+qty) },
+        { merge: true }
+      );
+    });
+    tx.set(
+      firestore.doc("settings/counter/orders/counter"),
+      {
+        revenue: FieldValue.increment(+parseInt(order?.totalAfterDiskonDanOngkir) || 0),
+        paidOrder: FieldValue.increment(+(order?.orders?.length || 0)),
+        totalOngkir: FieldValue.increment(+parseInt(order?.totalOngkir) || 0),
+      },
+      { merge: true }
+    );
+    return order;
+  });
+
 exports.notification = jakartaQiscusFn().https.onRequest(async (req, res) => {
   try {
     const notification = req.body;
@@ -575,135 +639,43 @@ exports.notification = jakartaQiscusFn().https.onRequest(async (req, res) => {
     const order_id_customer = notification.order_id.split("_")[2];
     if (order_id && order_id !== "CUST") {
       const orderDoc = firestore.doc(`orders/${order_id}`);
-
-      // if (notification.transaction_status === 'pending') {
       const findOrder = await orderDoc.get();
       const dataOrder = findOrder.data();
-      if (order_id !== "ORDER" && !dataOrder.kuitansi) {
+      if (!dataOrder) {
+        console.warn(`[midtrans] order ${order_id} tidak ditemukan`);
+        res.json({ status_code: 404 });
+        return;
+      }
+      const status = notification.transaction_status;
+      console.log(
+        `[midtrans] ${order_id}: ${status}/${notification.fraud_status || "-"} (${notification.payment_type || "-"})`
+      );
+
+      if (isMidtransPaid(notification)) {
+        const paidOrder = await applyMidtransPaid(orderDoc, notification);
+        if (paidOrder) {
+          // WA Qiscus: after the order is saved, failure is only logged
+          await sendPaymentReceivedWA(paidOrder, order_id, "midtrans");
+        } else {
+          // e.g. the next-day settlement of a card payment already counted at
+          // capture: keep the latest Midtrans data, count nothing twice.
+          await orderDoc.set({ midtransRes: notification }, { merge: true });
+          console.log(`[midtrans] ${order_id}: sudah diproses sebelumnya, stok/omzet/WA tidak diulang`);
+        }
+      } else if (midtransAlreadyProcessed(dataOrder) && !MIDTRANS_REFUND_STATUSES.includes(status)) {
+        // A late or out-of-order notification (pending, deny, expire, ...)
+        // must not turn a paid order back into unpaid.
+        await orderDoc.set({ midtransLastNotification: notification }, { merge: true });
+        console.warn(`[midtrans] ${order_id}: status ${status} diabaikan, order sudah lunas`);
+      } else if (!dataOrder.kuitansi) {
         await orderDoc.set(
           {
-            paymentStatus: notification.transaction_status,
+            paymentStatus: status,
             midtransRes: notification,
           },
           { merge: true }
         );
       }
-      let product = [
-        {
-          description: "Ongkir",
-          item_id: "ongkir",
-          price: dataOrder.totalOngkir,
-          quantity: 1,
-        },
-      ];
-      dataOrder.orders.map((ord) =>
-        ord.products.map((prod) => {
-          product.push({
-            description: prod.nama,
-            item_id: prod.sku,
-            price: prod.price,
-            quantity: prod.quantity,
-          });
-          if (prod.discount > 0) {
-            product.push({
-              description: `discount-${prod.nama}`,
-              item_id: prod.sku,
-              price: prod.discount,
-              quantity: 1,
-            });
-          }
-        })
-      );
-
-      if (notification.transaction_status === "settlement") {
-        await Promise.all(
-          dataOrder.orders.map(async (data) => {
-            await Promise.all(
-              data.products.map(async (prod) => {
-                await firestore.doc(`product/${prod.id}`).set(
-                  {
-                    updatedAt: Timestamp.now(),
-                    stok: FieldValue.increment(-prod.quantity),
-                    qty_sold: FieldValue.increment(+prod.quantity),
-                  },
-                  { merge: true }
-                );
-              })
-            );
-          })
-        );
-      }
-      if (notification.transaction_status === "settlement") {
-        // [QONTAK - dinonaktifkan, diganti Qiscus: sendPaymentReceivedWA di bawah]
-        // // sent wa qontak
-        // const baseUrl = functions.config().qontak.baseurl;
-        // const token = functions.config().qontak.token;
-        // const templatepaymentsuccess =
-        //   functions.config().qontak.templatepaymentsuccess;
-        // const channel = functions.config().qontak.channel;
-        // const response = await axios.post(
-        //   baseUrl,
-        //   {
-        //     to_number: dataOrder.senderPhone,
-        //     to_name: dataOrder.senderName,
-        //     message_template_id: templatepaymentsuccess,
-        //     channel_integration_id: channel,
-        //     language: {
-        //       code: "id",
-        //     },
-        //     parameters: {
-        //       body: [
-        //         {
-        //           key: "1",
-        //           value: "name",
-        //           value_text: dataOrder.senderName,
-        //         },
-        //         {
-        //           key: "2",
-        //           value: "price",
-        //           value_text: (
-        //             dataOrder.totalAfterDiskonDanOngkir ??
-        //             dataOrder.totalHargaProduk + dataOrder.totalOngkir
-        //           ).toString(),
-        //         },
-        //       ],
-        //     },
-        //   },
-        //   {
-        //     // baseURL: baseUrl,
-        //     headers: {
-        //       Authorization: `Bearer ${token}`,
-        //       // "Content-Type": "application/json"
-        //     },
-        //   }
-        // );
-
-        await orderDoc.set(
-          {
-            paidDate: Timestamp.now(),
-            orderStatus: "processing",
-          },
-          { merge: true }
-        );
-        const settDoc = firestore.doc(`settings/counter/orders/counter`);
-
-        await settDoc.set(
-          {
-            revenue: FieldValue.increment(
-              +parseInt(dataOrder?.totalAfterDiskonDanOngkir)
-            ),
-            paidOrder: FieldValue.increment(+dataOrder?.orders?.length),
-            totalOngkir: FieldValue.increment(
-              +parseInt(dataOrder?.totalOngkir)
-            ),
-          },
-          { merge: true }
-        );
-
-        // WA Qiscus: after the order is saved, failure is only logged
-        await sendPaymentReceivedWA(dataOrder, order_id, "midtrans");
-      }
-      // }
       res.json({ status_code: 200 });
     } else if (order_id === "CUST") {
       console.log(order_id_customer);
@@ -943,6 +915,7 @@ const REFUND_ROLES = ["admin", "Head Of Sales"];
 
 const webhookAppliedStock = (order) =>
   !!order.stockDeductedAt ||
+  !!order.midtransPaidAt ||
   order.payment?.status === "COMPLETED" ||
   ["settlement", "capture"].includes(order.midtransRes?.transaction_status);
 
