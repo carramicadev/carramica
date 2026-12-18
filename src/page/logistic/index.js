@@ -96,7 +96,8 @@ const Logistik = () => {
                 ? parseFloat(order.ongkir) // Convert string to number
                 : order.ongkir;
 
-            if (!isNaN(deliveryFee)) {
+            // Shipping Cost card: only count sub-orders already sent (resi set).
+            if (order.resi && !isNaN(deliveryFee)) {
               settlementDeliveryFeeSum += deliveryFee;
             }
           });
