@@ -23,8 +23,6 @@ import Logistik from "./page/logistic";
 import OrderList from "./page/orders/OrderList";
 import Settings from "./page/settings";
 import Product from "./page/products";
-import IntegrasiApi from "./page/integrasiApi";
-import { INTEGRASI_API_OWNER } from "./page/integrasiApi/constants";
 import Categories from "./page/categories";
 import ReportPage from "./page/report";
 import { NotificationProvider, NotificationFloatingButton, usePaymentNotification } from "./components/PaymentNotification";
@@ -188,16 +186,6 @@ function App() {
             </>
           );
         })}
-        {currentUser?.email === INTEGRASI_API_OWNER && (
-          <Route
-            path="/integrasi-api"
-            element={
-              <PrivateRoute>
-                <IntegrasiApi profile={profile} />
-              </PrivateRoute>
-            }
-          />
-        )}
         <Route path="/login" element={<Login />} />
         {!currentUser && <Route path="*" element={<Navigate to="/login" />} />}
       </Routes>

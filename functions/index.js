@@ -1968,6 +1968,3 @@ exports.sendPaymentReminders = jakartaQiscusFn({ timeoutSeconds: 300 })
 
 
 // API untuk carramica.com (API key) + halaman "Integrasi API" di ERM
-const { ermApi, integrasiApiAdmin } = require("./src/api/ermApi");
-exports.ermApi = ermApi;
-exports.integrasiApiAdmin = integrasiApiAdmin;
