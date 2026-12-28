@@ -11,11 +11,13 @@ import {
   XLg,
   BoxArrowRight,
   Gear,
+  KeyFill,
 } from "react-bootstrap-icons";
 import { Link, useLocation } from "react-router-dom";
 import { useAuth } from "../AuthContext";
 import { auth, firestore } from "../FirebaseFrovider";
 import { LogoutDialog } from "./logoutDialog";
+import { INTEGRASI_API_OWNER } from "../page/integrasiApi/constants";
 
 // Default menu items - tampil saat data rules belum dimuat
 const DEFAULT_MENU = [
@@ -247,6 +249,17 @@ const Header = () => {
                 <Gear size={16} />
                 <span>Settings</span>
               </Link>
+              {/* Integrasi API: hanya akun pemilik (server juga memeriksa email ini) */}
+              {currentUser?.email === INTEGRASI_API_OWNER && (
+                <Link
+                  to="/integrasi-api"
+                  style={styles.userDropdownItem}
+                  onClick={() => setShowUserMenu(false)}
+                >
+                  <KeyFill size={16} />
+                  <span>Integrasi API</span>
+                </Link>
+              )}
               <div
                 style={styles.userDropdownItem}
                 onClick={handleShowLogoutDialog}
