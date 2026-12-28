@@ -1123,10 +1123,11 @@ const AddOrder = () => {
             type: "pembayaran",
           });
 
+          // the payment link itself is saved on the order by createOrder
+          // (field `payment`, Xendit)
           await setDoc(
             orderRef,
             {
-              midtrans: result?.data?.items ?? {},
               isInvWASent: true,
             },
             { merge: true }
@@ -1159,7 +1160,6 @@ const AddOrder = () => {
               invoice_id: newOrderId ?? "",
               shippingDate: shippingDateTimestamp,
               totalAfterDiskonDanOngkir: totalAfterDiskonDanOngkir ?? 0,
-              midtrans: result?.data?.items ?? {},
               isInvWASent: true,
             },
             { merge: true }

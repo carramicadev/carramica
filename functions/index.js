@@ -19,8 +19,21 @@ const {
   formatRupiah,
   formatThousands,
 } = require("./src/services/qiscusWA");
+const {
+  XENDIT_SECRETS,
+  XENDIT_WEBHOOK_SECRETS,
+  createPaymentLink,
+  getSession: getXenditSession,
+  cancelPaymentLink,
+  isValidCallbackToken,
+  paymentUrl,
+  isPaymentLinkExpired,
+} = require("./src/services/xendit");
 const admin = require("firebase-admin");
 const axios = require("axios");
+// Midtrans is no longer used for new payment links (Xendit is). It stays only
+// so old Midtrans links keep working until they expire: the `notification`
+// webhook and cancelling an old order.
 const midtransClient = require("midtrans-client");
 const {
   getFirestore,
@@ -34,6 +47,36 @@ admin.initializeApp();
 // const logger = require("firebase-functions/logger");
 const CryptoJS = require("crypto-js");
 const firestore = admin.firestore();
+
+// Every callable below is for logged-in ERM staff only: a Firebase Auth user
+// that also has a users/{uid} document (created by an admin).
+const requireStaff = async (context) => {
+  if (!context?.auth?.uid) {
+    throw new functions.https.HttpsError(
+      "unauthenticated",
+      "Silakan login ke ERM terlebih dahulu"
+    );
+  }
+  const snap = await firestore.doc(`users/${context.auth.uid}`).get();
+  if (!snap.exists) {
+    throw new functions.https.HttpsError(
+      "permission-denied",
+      "Akun ini tidak terdaftar sebagai pengguna ERM"
+    );
+  }
+  return snap.data();
+};
+
+const requireAdmin = async (context) => {
+  const user = await requireStaff(context);
+  if (user.rules !== "admin") {
+    throw new functions.https.HttpsError(
+      "permission-denied",
+      "Hanya admin yang boleh melakukan ini"
+    );
+  }
+  return user;
+};
 
 // Create and deploy your first functions
 // https://firebase.google.com/docs/functions/get-started
@@ -227,6 +270,7 @@ const firestore = admin.firestore();
 // });
 
 exports.sumOrders = jakartaFn.https.onCall(async (data, context) => {
+  await requireStaff(context);
   try {
     const snapshot = await firestore.collection("orders").get();
 
@@ -278,83 +322,62 @@ exports.sumOrders = jakartaFn.https.onCall(async (data, context) => {
   }
 });
 
-exports.createOrder = jakartaFn.https.onCall(async (data, context) => {
-  try {
-    if (!data.id || !data.amount) {
+// Payment link for an order made in ERM (AddOrder). Xendit since 2026-12;
+// the old Midtrans Snap code is in git history (commit adb4e77 and earlier).
+// AddOrder writes orders/{id} first, then calls this. The amount is taken from
+// that document, and the link is saved on it as `payment`.
+// Returns { items: { redirect_url, token }, payment } so AddOrder keeps working.
+exports.createOrder = functions
+  .region("asia-southeast2")
+  .runWith({ secrets: XENDIT_SECRETS })
+  .https.onCall(async (data, context) => {
+    await requireStaff(context);
+    if (!data?.id) {
+      throw new functions.https.HttpsError("invalid-argument", "argumen tidak lengkap");
+    }
+    const orderRef = firestore.doc(`orders/${data.id}`);
+    const snap = await orderRef.get();
+    if (!snap.exists) {
+      throw new functions.https.HttpsError("not-found", `Order ${data.id} tidak ditemukan`);
+    }
+    const order = snap.data();
+    if (order.paymentStatus && order.paymentStatus !== "pending") {
       throw new functions.https.HttpsError(
-        "invalid-argument",
-        "argumen tidak lengkap"
+        "failed-precondition",
+        `Order ${data.id} berstatus ${order.paymentStatus}, link pembayaran tidak dibuat`
       );
     }
-    const apiKey = functions.config().midtrans.server.key;
-    const clientKey = functions.config().midtrans.client.key;
-    const status = functions.config().environment.status;
-
-    let isProduction = false;
-    if (status === "prod") {
-      isProduction = true;
+    const amount = Number(order.totalAfterDiskonDanOngkir);
+    if (data.amount != null && Number(data.amount) !== amount) {
+      console.warn(`[createOrder] ${data.id}: amount dari browser ${data.amount} != total order ${amount}, pakai total order`);
     }
-    let snap = new midtransClient.Snap({
-      isProduction: isProduction,
-      serverKey: apiKey,
-      clientKey: clientKey,
-    });
-    let parameter = {
-      transaction_details: {
-        order_id: `ORDER_${data.id}`,
-        gross_amount: data.amount,
-      },
-      credit_card: {
-        secure: true,
-      },
-      item_details: data.item,
-      customer_details: data.customer_details,
-      page_expiry: {
-        duration: 7,
-        unit: "days",
-      },
-    };
-
-    console.log(data);
-    // const response = await axios.post("https://app.sandbox.midtrans.com/snap/v1/transactions", {
-    //     transaction_details: {
-    //         order_id: `ORDER_${data.id}`,
-    //         gross_amount: data.amount
-    //     },
-    //     credit_card: {
-    //         secure: true
-    //     },
-    //     item_details: data.item,
-    //     customer_details: data.customer_details,
-    //     page_expiry: {
-    //         duration: 72,
-    //         unit: "hours"
-    //     }
-
-    // }, {
-    //     headers: {
-    //         'Accept': 'application/json',
-    //         'Content-Type': 'application/json',
-    //         'Authorization': `Basic ${apiKey}`
-    //     }
-    // });
-    const res = await snap.createTransaction(parameter);
-    // const notif = await snap.transaction.status(`ORDER_${data.id}`);
-    // const firestore = admin.firestore()
-    // const orderDoc = firestore.doc(`orders/${data.id}`);
-    // await orderDoc.set({
-    //     status: notif
-    // }, { merge: true })
-
-    return {
-      items: res,
-    };
-  } catch (e) {
-    throw new functions.https.HttpsError("internal", e.message);
-  }
-});
+    try {
+      const payment = await createPaymentLink({
+        invoiceId: data.id,
+        amount,
+        description: `Pembayaran Carramica ${data.id}`,
+      });
+      await Promise.all([
+        orderRef.set({ payment }, { merge: true }),
+        firestore.doc(`orders-backup/${data.id}`).set({ payment }, { merge: true }),
+      ]);
+      return {
+        items: { redirect_url: payment.url, token: payment.id },
+        payment: {
+          provider: payment.provider,
+          id: payment.id,
+          url: payment.url,
+          expiresAt: payment.expiresAt.toDate().toISOString(),
+        },
+      };
+    } catch (e) {
+      console.error(`[createOrder] ${data.id}:`, e.message);
+      throw new functions.https.HttpsError("internal", e.message);
+    }
+  });
 
 exports.cekStatus = jakartaFn.https.onCall(async (data, context) => {
+  await requireStaff(context);
   try {
     if (!data.order_id) {
       throw new functions.https.HttpsError(
@@ -384,72 +407,102 @@ exports.cekStatus = jakartaFn.https.onCall(async (data, context) => {
   }
 });
 
-// cancel order
-exports.cancelOrder = jakartaFn.https.onCall(async (data, context) => {
-  try {
-    if (!data.id) {
-      throw new functions.https.HttpsError(
-        "invalid-argument",
-        "argumen tidak lengkap"
-      );
+// cancel order (OrderList "Cancel", and "Delete"): make the payment link
+// unpayable and mark the order cancel. Decided here, not in the browser, so
+// an order that the customer paid a moment ago is never marked cancel.
+// Returns { canceled: true } or { alreadyPaid: true }.
+// Xendit orders: cancel the payment session. Older orders: Midtrans.
+// "Delete" removes orders/{id} before calling this; then only the link is
+// cancelled (found in orders-backup/{id}).
+const midtransSnap = () => {
+  const config = functions.config();
+  return new midtransClient.Snap({
+    isProduction: config.environment?.status === "prod",
+    serverKey: config.midtrans?.server?.key,
+    clientKey: config.midtrans?.client?.key,
+  });
+};
+
+exports.cancelOrder = functions
+  .region("asia-southeast2")
+  .runWith({ secrets: [...QISCUS_SECRETS, ...XENDIT_SECRETS] })
+  .https.onCall(async (data, context) => {
+    const user = await requireStaff(context);
+    if (!data?.id || String(data.id).includes("/")) {
+      throw new functions.https.HttpsError("invalid-argument", "argumen tidak lengkap");
     }
-    const apiKey = functions.config().midtrans.server.key;
-    const clientKey = functions.config().midtrans.client.key;
-    const status = functions.config().environment.status;
+    const orderRef = firestore.doc(`orders/${data.id}`);
+    try {
+      const snap = await orderRef.get();
+      const order = snap.exists ? snap.data() : null;
+      if (order?.paymentStatus === "settlement") return { alreadyPaid: true };
+      const linkSource = order?.payment
+        ? order
+        : (await firestore.doc(`orders-backup/${data.id}`).get()).data() || order;
 
-    let isProduction = false;
-    if (status === "prod") {
-      isProduction = true;
+      if (linkSource?.payment?.provider === "xendit" && linkSource.payment.id) {
+        const sessionId = linkSource.payment.id;
+        const result = await cancelPaymentLink(sessionId);
+        console.log(`[cancelOrder] ${data.id} Xendit ${sessionId}:`, JSON.stringify(result));
+        if (!result.canceled) {
+          // not ACTIVE any more: paid, expired or already cancelled
+          const session = await getXenditSession(sessionId).catch(() => null);
+          if (session?.status === "COMPLETED") {
+            // paid just before the click: make sure ERM records the payment
+            if (order) await handleXenditPaid(data.id, sessionId, null);
+            return { alreadyPaid: true };
+          }
+        }
+      } else if (linkSource) {
+        // Older order with a Midtrans link
+        const status = await midtransSnap()
+          .transaction.status(`ORDER_${data.id}`)
+          .catch(() => null);
+        if (isMidtransPaid(status)) {
+          // paid just before the click: make sure ERM records the payment
+          const paidOrder = order ? await applyMidtransPaid(orderRef, status) : null;
+          if (paidOrder) await sendPaymentReceivedWA(paidOrder, data.id, "midtrans");
+          return { alreadyPaid: true };
+        }
+        await midtransSnap()
+          .transaction.cancel(`ORDER_${data.id}`)
+          .catch((e) => console.warn(`[cancelOrder] ${data.id} Midtrans:`, e.message));
+      }
+
+      if (!order) return { canceled: true, deleted: true };
+      const outcome = await firestore.runTransaction(async (tx) => {
+        const fresh = await tx.get(orderRef);
+        if (!fresh.exists) return { canceled: true, deleted: true };
+        if (fresh.data().paymentStatus === "settlement") return { alreadyPaid: true };
+        const update = {
+          paymentStatus: "cancel",
+          orderStatus: "cancel",
+          canceledAt: Timestamp.now(),
+          canceledBy: context.auth.uid,
+          canceledByName: [user.firstName, user.lastName].filter(Boolean).join(" "),
+        };
+        if (fresh.data().payment?.provider === "xendit") {
+          update.payment = { status: "CANCELED" };
+        }
+        tx.set(orderRef, update, { merge: true });
+        return { canceled: true };
+      });
+      if (outcome.canceled) {
+        await firestore
+          .doc(`orders-backup/${data.id}`)
+          .set({ paymentStatus: "cancel", orderStatus: "cancel" }, { merge: true })
+          .catch(() => {});
+      }
+      return outcome;
+    } catch (e) {
+      console.error(`[cancelOrder] ${data.id}:`, e.message);
+      throw new functions.https.HttpsError("internal", e.message);
     }
-    let snap = new midtransClient.Snap({
-      isProduction: isProduction,
-      serverKey: apiKey,
-      clientKey: clientKey,
-    });
-    snap.transaction.cancel(`ORDER_${data.id}`).then((response) => {
-      return {
-        items: response,
-      };
-      // do something to `response` object
-    });
-
-    // console.log(data)
-    // const response = await axios.post("https://app.sandbox.midtrans.com/snap/v1/transactions", {
-    //     transaction_details: {
-    //         order_id: `ORDER_${data.id}`,
-    //         gross_amount: data.amount
-    //     },
-    //     credit_card: {
-    //         secure: true
-    //     },
-    //     item_details: data.item,
-    //     customer_details: data.customer_details,
-    //     page_expiry: {
-    //         duration: 72,
-    //         unit: "hours"
-    //     }
-
-    // }, {
-    //     headers: {
-    //         'Accept': 'application/json',
-    //         'Content-Type': 'application/json',
-    //         'Authorization': `Basic ${apiKey}`
-    //     }
-    // });
-    // const res = await snap.createTransaction(parameter);
-    // const notif = await snap.transaction.status(`ORDER_${data.id}`);
-    // const firestore = admin.firestore()
-    // const orderDoc = firestore.doc(`orders/${data.id}`);
-    // await orderDoc.set({
-    //     status: notif
-    // }, { merge: true })
-  } catch (e) {
-    throw new functions.https.HttpsError("internal", e.message);
-  }
-});
+  });
 
 // delete payment linl
 exports.deletePaymentLink = jakartaFn.https.onCall(async (data, context) => {
+  await requireStaff(context);
   try {
     if (!data.id) {
       throw new functions.https.HttpsError(
@@ -489,7 +542,7 @@ exports.deletePaymentLink = jakartaFn.https.onCall(async (data, context) => {
 // must not stop paidDate / orderStatus / revenue counters from being saved.
 const sendPaymentReceivedWA = async (dataOrder, orderId, source) => {
   try {
-    await sendQiscusTemplate({
+    const sent = await sendQiscusTemplate({
       to: dataOrder?.senderPhone,
       template: QISCUS_TEMPLATES.pembayaranDiterima,
       params: [
@@ -500,7 +553,11 @@ const sendPaymentReceivedWA = async (dataOrder, orderId, source) => {
         ),
       ],
     });
-    console.log(`[${source}] WA pembayaran diterima terkirim: ${orderId}`);
+    console.log(
+      sent?.skipped
+        ? `[${source}] WA pembayaran diterima dilewati (${sent.reason}): ${orderId}`
+        : `[${source}] WA pembayaran diterima terkirim: ${orderId}`
+    );
   } catch (error) {
     console.error(
       `[${source}] WA pembayaran diterima GAGAL (order tetap diproses): ${orderId}`,
@@ -509,7 +566,8 @@ const sendPaymentReceivedWA = async (dataOrder, orderId, source) => {
   }
 };
 
-// after payment
+// after payment (Midtrans). Kept only for older orders whose Midtrans link is
+// still open; new orders are paid through Xendit (xenditWebhook below).
 // Midtrans: when is a notification a successful payment?
 // - settlement: paid (bank transfer, e-wallet, QRIS, and cards one day later)
 // - capture + fraud_status accept: a card payment that went through. Midtrans
@@ -520,9 +578,12 @@ const isMidtransPaid = (n) =>
   n?.transaction_status === "settlement" ||
   (n?.transaction_status === "capture" && n?.fraud_status === "accept");
 // An order counts as processed when this handler already ran the paid steps
-// (midtransPaidAt), or the code before it did (settlement + paidDate).
+// (midtransPaidAt), the Xendit webhook did (stockDeductedAt), or the code
+// before it did (paidDate with settlement, or refunded afterwards in ERM).
 const midtransAlreadyProcessed = (order) =>
-  !!order?.midtransPaidAt || (order?.paymentStatus === "settlement" && !!order?.paidDate);
+  !!order?.midtransPaidAt ||
+  !!order?.stockDeductedAt ||
+  (!!order?.paidDate && ["settlement", "refund"].includes(order?.paymentStatus));
 
 // Runs the paid steps for an order exactly once: status, stock, counters.
 // Returns the order data when it ran now, null when it already ran before.
@@ -662,164 +723,321 @@ exports.notification = jakartaQiscusFn().https.onRequest(async (req, res) => {
   }
 });
 
-// notif paper
-exports.paperNotification = jakartaQiscusFn().https.onRequest(async (req, res) => {
+
+// ---------------------------------------------------------------------------
+// Xendit webhook (Payment Sessions). Set this URL in the Xendit dashboard,
+// Webhooks -> Payment Session:
+//   https://asia-southeast2-<project>.cloudfunctions.net/xenditWebhook
+// Events: payment_session.completed (paid), payment_session.expired.
+//
+// Paid is handled once per order in a transaction: paymentStatus
+// "settlement", paidDate, orderStatus "processing", stock and counters, the
+// same as the Midtrans `notification` webhook. Xendit retries a delivery that
+// does not get a 2xx, so a repeat finds the order already paid and stops.
+const handleXenditPaid = async (orderId, sessionId, event) => {
+  const orderRef = firestore.doc(`orders/${orderId}`);
+  // Cheap checks first, so an event for an unknown / old link is answered
+  // with 200 and not retried by Xendit.
+  const current = await orderRef.get();
+  if (!current.exists) return { skipped: "order not found" };
+  if (current.data().payment?.id !== sessionId) return { skipped: "not the current payment link of this order" };
+  if (current.data().paymentStatus === "settlement") return { skipped: "already paid" };
+
+  // Do not trust the webhook body alone: ask Xendit for the session.
+  let session;
   try {
-    const notification = req.body;
-    // sent wa
-    console.log("resPaper", notification);
-    const order_id = notification.data.invoice.number;
-    // const order_id_customer = notification.order_id.split("_")[3];
-    if (order_id) {
-      const orderDoc = firestore.doc(`orders/${order_id}`);
-      if (notification.data.invoice.status === "paid") {
-        await orderDoc.set(
-          {
-            paymentStatus: "settlement",
-            paperRes: notification,
-          },
-          { merge: true }
-        );
-      } else {
-        await orderDoc.set(
-          {
-            paymentStatus: notification.data.invoice.status,
-            paperRes: notification,
-          },
-          { merge: true }
-        );
-      }
-
-      // if (notification.transaction_status === 'pending') {
-      const findOrder = await orderDoc.get();
-      const dataOrder = findOrder.data();
-      let product = [
-        {
-          description: "Ongkir",
-          item_id: "ongkir",
-          price: dataOrder.totalOngkir,
-          quantity: 1,
-        },
-      ];
-      dataOrder.orders.map((ord) =>
-        ord.products.map((prod) => {
-          product.push({
-            description: prod.nama,
-            item_id: prod.sku,
-            price: prod.price,
-            quantity: prod.quantity,
-          });
-          if (prod.discount > 0) {
-            product.push({
-              description: `discount-${prod.nama}`,
-              item_id: prod.sku,
-              price: prod.discount,
-              quantity: 1,
-            });
-          }
-        })
-      );
-
-      if (notification.data.invoice.status === "paid") {
-        await Promise.all(
-          dataOrder.orders.map(async (data) => {
-            await Promise.all(
-              data.products.map(async (prod) => {
-                await firestore.doc(`product/${prod.id}`).set(
-                  {
-                    updatedAt: Timestamp.now(),
-                    stok: FieldValue.increment(-prod.quantity),
-                    qty_sold: FieldValue.increment(+prod.quantity),
-                  },
-                  { merge: true }
-                );
-              })
-            );
-          })
-        );
-      }
-      if (notification.data.invoice.status === "paid") {
-        // [QONTAK - dinonaktifkan, diganti Qiscus: sendPaymentReceivedWA di bawah]
-        // // sent wa qontak
-        // const baseUrl = functions.config().qontak.baseurl;
-        // const token = functions.config().qontak.token;
-        // const templatepaymentsuccess =
-        //   functions.config().qontak.templatepaymentsuccess;
-        // const channel = functions.config().qontak.channel;
-        // const response = await axios.post(
-        //   baseUrl,
-        //   {
-        //     to_number: dataOrder.senderPhone,
-        //     to_name: dataOrder.senderName,
-        //     message_template_id: templatepaymentsuccess,
-        //     channel_integration_id: channel,
-        //     language: {
-        //       code: "id",
-        //     },
-        //     parameters: {
-        //       body: [
-        //         {
-        //           key: "1",
-        //           value: "name",
-        //           value_text: dataOrder.senderName,
-        //         },
-        //         {
-        //           key: "2",
-        //           value: "price",
-        //           value_text: (
-        //             dataOrder.totalAfterDiskonDanOngkir ??
-        //             dataOrder.totalHargaProduk + dataOrder.totalOngkir
-        //           ).toString(),
-        //         },
-        //       ],
-        //     },
-        //   },
-        //   {
-        //     // baseURL: baseUrl,
-        //     headers: {
-        //       Authorization: `Bearer ${token}`,
-        //       // "Content-Type": "application/json"
-        //     },
-        //   }
-        // );
-
-        await orderDoc.set(
-          {
-            paidDate: Timestamp.now(),
-            orderStatus: "processing",
-          },
-          { merge: true }
-        );
-        const settDoc = firestore.doc(`settings/counter/orders/counter`);
-
-        await settDoc.set(
-          {
-            revenue: FieldValue.increment(
-              +parseInt(dataOrder?.totalHargaProduk)
-            ),
-            totalOrder: FieldValue.increment(+dataOrder?.orders?.length),
-            paidOrder: FieldValue.increment(+dataOrder?.orders?.length),
-            totalOngkir: FieldValue.increment(
-              +parseInt(dataOrder?.totalOngkir)
-            ),
-          },
-          { merge: true }
-        );
-
-        // WA Qiscus: after the order is saved, failure is only logged
-        await sendPaymentReceivedWA(dataOrder, order_id, "paper");
-      }
-      // }
-      res.json({ status_code: 200 });
-    }
+    session = await getXenditSession(sessionId);
   } catch (e) {
-    console.log(e);
-    res.json({ status_code: 400 });
+    if (e.status === 404) return { skipped: "session not found at Xendit", alert: true };
+    throw e; // network / 5xx: answer non-2xx so Xendit retries
   }
+  if (session?.status !== "COMPLETED") {
+    return { skipped: `session status ${session?.status}` };
+  }
+
+  const result = await firestore.runTransaction(async (tx) => {
+    const snap = await tx.get(orderRef);
+    if (!snap.exists) return { skipped: "order not found" };
+    const order = snap.data();
+    if (order.payment?.id !== sessionId) return { skipped: "not the current payment link of this order" };
+    if (order.paymentStatus === "settlement") return { skipped: "already paid" };
+    const total = Number(order.totalAfterDiskonDanOngkir);
+    if (session.amount != null && Number(session.amount) !== total) {
+      return { skipped: `amount mismatch: xendit ${session.amount}, order ${total}`, alert: true };
+    }
+
+    const now = Timestamp.now();
+    tx.set(
+      orderRef,
+      {
+        paymentStatus: "settlement",
+        paidDate: now,
+        orderStatus: "processing",
+        // stock and counters below were applied; refundOrder reverses them
+        stockDeductedAt: now,
+        payment: {
+          status: "COMPLETED",
+          paidAt: now,
+          paymentId: session.payment_id || event?.data?.payment_id || null,
+          paymentRequestId:
+            session.payment_request_id || event?.data?.payment_request_id || null,
+        },
+      },
+      { merge: true }
+    );
+    // stock: the same writes as the Midtrans webhook
+    const qtyByProduct = {};
+    (order.orders || []).forEach((sub) =>
+      (sub.products || []).forEach((prod) => {
+        if (!prod?.id) return;
+        qtyByProduct[prod.id] = (qtyByProduct[prod.id] || 0) + Number(prod.quantity || 0);
+      })
+    );
+    Object.entries(qtyByProduct).forEach(([productId, qty]) => {
+      tx.set(
+        firestore.doc(`product/${productId}`),
+        {
+          updatedAt: now,
+          stok: FieldValue.increment(-qty),
+          qty_sold: FieldValue.increment(+qty),
+        },
+        { merge: true }
+      );
+    });
+    tx.set(
+      firestore.doc("settings/counter/orders/counter"),
+      {
+        revenue: FieldValue.increment(+parseInt(order.totalAfterDiskonDanOngkir) || 0),
+        paidOrder: FieldValue.increment(+(order.orders?.length || 0)),
+        totalOngkir: FieldValue.increment(+parseInt(order.totalOngkir) || 0),
+      },
+      { merge: true }
+    );
+    return { paid: true, order };
+  });
+
+  if (result.paid) {
+    await firestore
+      .doc(`orders-backup/${orderId}`)
+      .set({ paymentStatus: "settlement", paidDate: Timestamp.now() }, { merge: true })
+      .catch((e) => console.error(`[xenditWebhook] backup ${orderId}:`, e.message));
+    // after the order is saved; a WhatsApp failure is only logged
+    await sendPaymentReceivedWA(result.order, orderId, "xendit");
+  }
+  return result;
+};
+
+const handleXenditExpired = async (orderId, sessionId) => {
+  const orderRef = firestore.doc(`orders/${orderId}`);
+  return firestore.runTransaction(async (tx) => {
+    const snap = await tx.get(orderRef);
+    if (!snap.exists) return { skipped: "order not found" };
+    const order = snap.data();
+    if (order.payment?.id !== sessionId) return { skipped: "not the current payment link of this order" };
+    if (order.paymentStatus !== "pending") return { skipped: `paymentStatus ${order.paymentStatus}` };
+    tx.set(
+      orderRef,
+      { paymentStatus: "expire", payment: { status: "EXPIRED" } },
+      { merge: true }
+    );
+    return { expired: true };
+  });
+};
+
+exports.xenditWebhook = functions
+  .region("asia-southeast2")
+  .runWith({ secrets: [...QISCUS_SECRETS, ...XENDIT_WEBHOOK_SECRETS] })
+  .https.onRequest(async (req, res) => {
+    if (req.method !== "POST") return res.status(405).json({ ok: false });
+    if (!isValidCallbackToken(req.get("x-callback-token"))) {
+      console.error("[xenditWebhook] token tidak valid, request ditolak");
+      return res.status(401).json({ ok: false });
+    }
+    const event = req.body || {};
+    // The API reference names the session id `payment_session_id`; the
+    // dashboard's test events send it as `data.id`. Accept both.
+    const sessionId = event.data?.payment_session_id || event.data?.id;
+    if (typeof sessionId !== "string" || !sessionId.startsWith("ps-")) {
+      console.warn(
+        `[xenditWebhook] ${event.event}: tanpa id payment session, field data: ${Object.keys(event.data || {}).join(",")}`
+      );
+      return res.status(200).json({ ok: true, ignored: true });
+    }
+    try {
+      // reference_id is the invoice id; if it is missing, find the order by
+      // the link it holds
+      let orderId = event.data?.reference_id;
+      if (typeof orderId !== "string" || !orderId || orderId.includes("/")) {
+        const found = await firestore
+          .collection("orders")
+          .where("payment.id", "==", sessionId)
+          .limit(1)
+          .get();
+        orderId = found.empty ? null : found.docs[0].id;
+      }
+      if (!orderId) {
+        console.warn(`[xenditWebhook] ${event.event} ${sessionId}: tidak ada order dengan link ini`);
+        return res.status(200).json({ ok: true, ignored: true });
+      }
+      let result;
+      if (event.event === "payment_session.completed") {
+        result = await handleXenditPaid(orderId, sessionId, event);
+      } else if (event.event === "payment_session.expired") {
+        result = await handleXenditExpired(orderId, sessionId);
+      } else {
+        result = { ignored: event.event };
+      }
+      const log = result.alert ? console.error : console.log;
+      // never log the order itself (customer name, phone, address)
+      const { order: _order, ...summary } = result;
+      log(`[xenditWebhook] ${event.event} ${orderId} ${sessionId}:`, JSON.stringify(summary));
+      return res.status(200).json({ ok: true });
+    } catch (e) {
+      // non-2xx -> Xendit retries later
+      console.error(`[xenditWebhook] ${event.event} ${sessionId} gagal:`, e.message);
+      return res.status(500).json({ ok: false });
+    }
+  });
+
+// ---------------------------------------------------------------------------
+// Refund (OrderList "Refund", admin / Head Of Sales). The money itself is
+// returned outside ERM: in the Xendit dashboard for cards / e-wallets, or by
+// bank transfer (virtual account and Alfamart/Indomaret payments cannot be
+// refunded through Xendit). This records the refund and reverses what the
+// payment webhook did:
+// - stock: back for every sub-order that was not shipped yet (no resi, not
+//   sent / cancelled / refunded)
+// - counters: revenue, paidOrder and totalOngkir go back down
+// Both only when the webhook applied them (Xendit: stockDeductedAt or
+// payment.status COMPLETED; Midtrans: midtransRes settlement). An order paid
+// by kuitansi never touched stock or counters, so nothing is reversed.
+const REFUND_ROLES = ["admin", "Head Of Sales"];
+
+const webhookAppliedStock = (order) =>
+  !!order.stockDeductedAt ||
+  !!order.midtransPaidAt ||
+  order.payment?.status === "COMPLETED" ||
+  ["settlement", "capture"].includes(order.midtransRes?.transaction_status);
+
+exports.refundOrder = jakartaFn.https.onCall(async (data, context) => {
+  const user = await requireStaff(context);
+  if (!REFUND_ROLES.includes(user.rules)) {
+    throw new functions.https.HttpsError(
+      "permission-denied",
+      "Refund hanya untuk admin dan Head Of Sales"
+    );
+  }
+  const id = String(data?.id || "");
+  const note = String(data?.note || "").trim();
+  const amount = Math.round(Number(data?.amount));
+  if (!id || id.includes("/")) {
+    throw new functions.https.HttpsError("invalid-argument", "nomor order wajib");
+  }
+  if (note.length < 5 || note.length > 500) {
+    throw new functions.https.HttpsError(
+      "invalid-argument",
+      "Catatan refund wajib diisi (5-500 karakter), mis. ditransfer ke rekening mana"
+    );
+  }
+
+  const orderRef = firestore.doc(`orders/${id}`);
+  const result = await firestore.runTransaction(async (tx) => {
+    const snap = await tx.get(orderRef);
+    if (!snap.exists) {
+      throw new functions.https.HttpsError("not-found", `Order ${id} tidak ditemukan`);
+    }
+    const order = snap.data();
+    if (order.paymentStatus !== "settlement") {
+      throw new functions.https.HttpsError(
+        "failed-precondition",
+        order.paymentStatus === "refund"
+          ? `Order ${id} sudah di-refund`
+          : `Order ${id} belum lunas (status ${order.paymentStatus}), tidak bisa di-refund`
+      );
+    }
+    const total = Number(order.totalAfterDiskonDanOngkir) || 0;
+    if (!Number.isFinite(amount) || amount <= 0 || amount > total) {
+      throw new functions.https.HttpsError(
+        "invalid-argument",
+        `Jumlah refund harus 1 - ${total}`
+      );
+    }
+
+    const now = Timestamp.now();
+    const applied = webhookAppliedStock(order);
+    const notShipped = (sub) =>
+      !sub?.resi && !["sent", "cancel", "refund"].includes(sub?.orderStatus);
+    const stockBack = {};
+    const shippedSubOrders = [];
+    (order.orders || []).forEach((sub, i) => {
+      if (!notShipped(sub)) {
+        shippedSubOrders.push(sub?.orderId || sub?.ordId || `#${i + 1}`);
+        return;
+      }
+      (sub.products || []).forEach((prod) => {
+        if (!prod?.id) return;
+        stockBack[prod.id] = (stockBack[prod.id] || 0) + Number(prod.quantity || 0);
+      });
+    });
+
+    if (applied) {
+      Object.entries(stockBack).forEach(([productId, qty]) => {
+        if (qty <= 0) return;
+        tx.set(
+          firestore.doc(`product/${productId}`),
+          {
+            updatedAt: now,
+            stok: FieldValue.increment(+qty),
+            qty_sold: FieldValue.increment(-qty),
+          },
+          { merge: true }
+        );
+      });
+      tx.set(
+        firestore.doc("settings/counter/orders/counter"),
+        {
+          revenue: FieldValue.increment(-(parseInt(order.totalAfterDiskonDanOngkir) || 0)),
+          paidOrder: FieldValue.increment(-(order.orders?.length || 0)),
+          totalOngkir: FieldValue.increment(-(parseInt(order.totalOngkir) || 0)),
+        },
+        { merge: true }
+      );
+    }
+
+    const refund = {
+      at: now,
+      byUid: context.auth.uid,
+      byName: [user.firstName, user.lastName].filter(Boolean).join(" "),
+      amount,
+      full: amount === total,
+      note,
+      paymentProvider: order.payment?.provider || (order.midtrans ? "midtrans" : order.kuitansi ? "kuitansi" : null),
+      stockReturned: applied
+        ? Object.entries(stockBack).map(([productId, qty]) => ({ productId, qty }))
+        : [],
+      stockNotReturnedReason: applied ? null : "stok tidak dipotong saat pembayaran (mis. kuitansi)",
+      shippedSubOrders,
+      countersReversed: applied,
+    };
+    tx.set(
+      orderRef,
+      { paymentStatus: "refund", orderStatus: "refund", refund },
+      { merge: true }
+    );
+    return { refunded: true, amount, stockReturned: refund.stockReturned, shippedSubOrders, countersReversed: applied };
+  });
+
+  await firestore
+    .doc(`orders-backup/${id}`)
+    .set({ paymentStatus: "refund", orderStatus: "refund" }, { merge: true })
+    .catch(() => {});
+  console.log(`[refundOrder] ${id} oleh ${context.auth.uid}:`, JSON.stringify(result));
+  return result;
 });
 
 // add user
 exports.createUser = jakartaFn.https.onCall(async (data, context) => {
+  await requireAdmin(context);
   let isError = false;
 
   try {
@@ -848,6 +1066,13 @@ exports.createUser = jakartaFn.https.onCall(async (data, context) => {
 });
 // delete user
 exports.deleteUser = jakartaFn.https.onCall(async (data, context) => {
+  await requireAdmin(context);
+  if (data?.id && data.id === context.auth.uid) {
+    throw new functions.https.HttpsError(
+      "failed-precondition",
+      "Tidak bisa menghapus akun sendiri"
+    );
+  }
   try {
     const deleteUser = await admin.auth().deleteUser(data.id);
     return deleteUser;
@@ -856,6 +1081,7 @@ exports.deleteUser = jakartaFn.https.onCall(async (data, context) => {
   }
 });
 exports.getDistrict = jakartaFn.https.onCall(async (data, context) => {
+  await requireStaff(context);
   try {
     if (!data.value) {
       throw new functions.https.HttpsError(
@@ -886,6 +1112,7 @@ exports.getDistrict = jakartaFn.https.onCall(async (data, context) => {
 });
 
 exports.getRates = jakartaFn.https.onCall(async (data, context) => {
+  await requireStaff(context);
   try {
     if (
       !data.items ||
@@ -1205,6 +1432,7 @@ exports.getRates = jakartaFn.https.onCall(async (data, context) => {
 // (throws on failure, so the frontend only marks a WA as sent when it was sent).
 exports.qontakSendWAToSender = jakartaQiscusFn().https.onCall(
   async (data, context) => {
+  await requireStaff(context);
     const requireFields = (...fields) => {
       if (fields.some((field) => !data?.[field])) {
         throw new functions.https.HttpsError(
@@ -1499,7 +1727,7 @@ Thank you:) `;
 // Each reminder is sent at most once, and ONLY inside its own window:
 //   H+1:  24 - <72  jam
 //   H+3:  72 - <120 jam
-//   H+5: 120 - <168 jam (link Midtrans berlaku 7 hari)
+//   H+5: 120 - <168 jam (link pembayaran berlaku 7 hari, PAYMENT_LINK_DAYS)
 // A reminder whose window has already passed (e.g. WhatsApp was down) is
 // skipped, never sent late, so an order gets at most one reminder per run and
 // orders older than 168 jam (7 hari) never get any reminder.
@@ -1508,7 +1736,8 @@ Thank you:) `;
 // become due overnight go out at 05:00 (still inside their window).
 // `params` must match the template's variables exactly ({{1}}, {{2}}, ...).
 // Returns null when the order lacks data the template needs (order is skipped).
-const nameAndLink = (order) => [order.senderName, order.midtrans.redirect_url];
+// The link is Xendit's (order.payment.url) or, for older orders, Midtrans'.
+const nameAndLink = (order) => [order.senderName, paymentUrl(order)];
 // [lama] carramica_reminder_h5 (Utility) only had {{1}} = link:
 // const linkOnly = (order) => [order.midtrans.redirect_url];
 // carramica_reminder_h5_new: {{1}} nama, {{2}} nomor pesanan,
@@ -1522,7 +1751,7 @@ const finalReminderParams = (order, orderId) => {
     order.senderName,
     order.invoice_id || orderId,
     formatThousands(total),
-    order.midtrans.redirect_url,
+    paymentUrl(order),
   ];
 };
 const REMINDER_STAGES = [
@@ -1547,11 +1776,11 @@ const lastReminderSentAt = (reminders) => {
   return times.length ? new Date(Math.max(...times.map((d) => d.getTime()))) : null;
 };
 
-// Note: runWith() changes jakartaFn itself, so functions defined below this one
-// (createPartner, createTransaction) also inherit these options. That was
-// already true for timeoutSeconds before Qiscus; kept as is on purpose.
-exports.sendPaymentReminders = jakartaFn
-  .runWith({ timeoutSeconds: 300, secrets: QISCUS_SECRETS })
+// [lama] jakartaFn.runWith(...) mengubah builder bersama jakartaFn, sehingga
+// function yang didefinisikan sesudahnya ikut mendapat timeout/secret ini.
+// exports.sendPaymentReminders = jakartaFn
+//   .runWith({ timeoutSeconds: 300, secrets: QISCUS_SECRETS })
+exports.sendPaymentReminders = jakartaQiscusFn({ timeoutSeconds: 300 })
   // [lama] .pubsub.schedule("every 24 hours")
   .pubsub.schedule("*/30 5-22 * * *")
   .timeZone("Asia/Jakarta")
@@ -1671,11 +1900,21 @@ exports.sendPaymentReminders = jakartaFn
           if (
             !orderData.senderPhone ||
             !orderData.senderName ||
-            !orderData.midtrans?.redirect_url
+            !paymentUrl(orderData)
           ) {
             console.warn(
               `Skipping order ${doc.id}: missing phone, name, or payment URL`
             );
+            skippedCount++;
+            continue;
+          }
+
+          // A Xendit link that has expired or was canceled can no longer be paid
+          if (
+            isPaymentLinkExpired(orderData, currentDate) ||
+            ["EXPIRED", "CANCELED"].includes(orderData.payment?.status)
+          ) {
+            console.warn(`Skipping order ${doc.id}: link pembayaran sudah tidak berlaku`);
             skippedCount++;
             continue;
           }
@@ -1728,89 +1967,4 @@ exports.sendPaymentReminders = jakartaFn
   });
 
 
-// paper id
-exports.createPartner = jakartaFn.https.onCall(async (data, context) => {
-  try {
-    if (!data.phone || !data.name || !data.number || !data.type) {
-      throw new functions.https.HttpsError(
-        "invalid-argument",
-        "argumen tidak lengkap"
-      );
-    }
-    const client_id = functions.config().paperid.client_id;
-    const client_secret = functions.config().paperid.client_secret;
-    const baseURL = functions.config().paperid.url;
-
-    const response = await axios.post(
-      "/v2/partners",
-      {
-        phone: data.phone,
-        name: data.name,
-        number: data.number,
-        type: data.type,
-      },
-      {
-        baseURL: baseURL,
-        headers: {
-          Accept: "application/json",
-          "Content-Type": "application/json",
-          // 'Authorization': `Basic ${apiKey}`
-          client_id: client_id,
-          client_secret: client_secret,
-        },
-      }
-    );
-
-    return {
-      items: response.data,
-    };
-  } catch (e) {
-    throw new functions.https.HttpsError("internal", e.message);
-  }
-});
-
-exports.createTransaction = jakartaFn.https.onCall(async (data, context) => {
-  try {
-    if (!data.data) {
-      throw new functions.https.HttpsError(
-        "invalid-argument",
-        "Missing transaction data"
-      );
-    }
-    const client_id = functions.config().paperid.client_id;
-    const client_secret = functions.config().paperid.client_secret;
-    const baseURL = functions.config().paperid.url;
-    console.log(data);
-    const response = await axios({
-      method: "post",
-      url: `${baseURL}/v1/store-invoice`,
-      data: data.data, // Pass the transaction data directly
-      headers: {
-        Accept: "application/json",
-        "Content-Type": "application/json",
-        client_id: client_id,
-        client_secret: client_secret,
-      },
-      timeout: 10000, // 10 seconds timeout
-    });
-
-    console.log(response.data);
-    // const itemLinks = response.data.data.payment_id;
-    // const resTrans = await axios({
-    //   method: "get",
-    //   url: `${baseURL}/v1/payment/request/${itemLinks}`,
-    //   headers: {
-    //     Accept: "application/json",
-    //     "Content-Type": "application/json",
-    //     client_id: client_id,
-    //     client_secret: client_secret,
-    //   },
-    //   timeout: 10000, // 10 seconds timeout
-    // });
-    return {
-      items: response.data,
-    };
-  } catch (e) {
-    throw new functions.https.HttpsError("internal", e.message);
-  }
-});
+// API untuk carramica.com (API key) + halaman "Integrasi API" di ERM

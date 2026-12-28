@@ -498,7 +498,9 @@ export default function DownloadPdfDialog(props) {
                               <p>
                                 <strong>Gift Card:</strong>
                                 <br />
-                                {data?.giftCard}
+                                <span style={{ whiteSpace: "pre-line" }}>
+                                  {data?.giftCard}
+                                </span>
                               </p>
                               <p>
                                 <strong>To:</strong>

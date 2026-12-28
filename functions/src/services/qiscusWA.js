@@ -31,6 +31,51 @@ const TEMPLATES = {
   reminderH5: "carramica_reminder_h5_new",
 };
 
+// ---------------------------------------------------------------------------
+// Testing safety: outside carramica-prod, WhatsApp only goes to the internal
+// whitelist. The testing project (charamica-8bb03) holds real old customer
+// numbers, so every other number is skipped, never sent.
+// The list lives in Firestore settings/integrasiApi.waWhitelist and is edited
+// on the "Integrasi API" page; until it is saved nothing is sent in testing.
+const PROD_PROJECT_ID = "carramica-prod";
+// Intentionally empty: the numbers live only in Firestore (edited on the
+// Integrasi API page), never in code. Empty = no WhatsApp at all in testing.
+const DEFAULT_WA_WHITELIST = [];
+const WHITELIST_DOC = "settings/integrasiApi";
+const WHITELIST_CACHE_MS = 60 * 1000;
+
+const currentProjectId = () => {
+  if (process.env.GCLOUD_PROJECT) return process.env.GCLOUD_PROJECT;
+  try {
+    return JSON.parse(process.env.FIREBASE_CONFIG || "{}").projectId || "";
+  } catch (e) {
+    return "";
+  }
+};
+// Fail-safe: anything that is not exactly the prod project counts as testing.
+const isProdProject = () => currentProjectId() === PROD_PROJECT_ID;
+
+let whitelistCache = { at: 0, numbers: null };
+const getWaWhitelist = async () => {
+  if (whitelistCache.numbers && Date.now() - whitelistCache.at < WHITELIST_CACHE_MS) {
+    return whitelistCache.numbers;
+  }
+  let list = DEFAULT_WA_WHITELIST;
+  try {
+    const snap = await require("firebase-admin").firestore().doc(WHITELIST_DOC).get();
+    const saved = snap.exists ? snap.data()?.waWhitelist : null;
+    if (Array.isArray(saved)) list = saved;
+  } catch (e) {
+    console.warn("Whitelist WA tidak bisa dibaca, pakai daftar bawaan:", e.message);
+  }
+  const numbers = new Set(list.map((item) => toWhatsAppNumber(item?.number)).filter(Boolean));
+  whitelistCache = { at: Date.now(), numbers };
+  return numbers;
+};
+const clearWaWhitelistCache = () => {
+  whitelistCache = { at: 0, numbers: null };
+};
+
 const toNumber = (value) => {
   if (typeof value === "number") return value;
   const text = String(value ?? "").trim();
@@ -112,6 +157,16 @@ const sendQiscusTemplate = async ({ to, template, params = [] }) => {
   const toNumberWA = toWhatsAppNumber(to);
   if (!toNumberWA) throw new Error("Nomor WhatsApp tujuan kosong");
 
+  if (!isProdProject()) {
+    const whitelist = await getWaWhitelist();
+    if (!whitelist.has(toNumberWA)) {
+      console.log(
+        `[WA TESTING] ${template} TIDAK dikirim: nomor ...${toNumberWA.slice(-4)} bukan whitelist (project ${currentProjectId() || "?"})`
+      );
+      return { skipped: true, reason: "not_whitelisted" };
+    }
+  }
+
   const parameters = params.map(toParameterText);
   const emptyIndex = parameters.findIndex((text) => !text);
   if (emptyIndex !== -1) {
@@ -167,6 +222,13 @@ const sendQiscusTemplate = async ({ to, template, params = [] }) => {
 
 module.exports = {
   QISCUS_SECRETS,
+  PROD_PROJECT_ID,
+  DEFAULT_WA_WHITELIST,
+  WHITELIST_DOC,
+  currentProjectId,
+  isProdProject,
+  getWaWhitelist,
+  clearWaWhitelistCache,
   TEMPLATES,
   sendQiscusTemplate,
   formatRupiah,
